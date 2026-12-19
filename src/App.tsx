@@ -6,7 +6,21 @@ import { AccountSettingsModal } from "./components/AccountSettingsModal";
 import { SideDrawer } from "./components/SideDrawer";
 import { ContactsModal } from "./components/ContactsModal";
 import { QuickScriptModal } from "./components/QuickScriptModal";
+import { BulkSenderModal, type BulkAccountConfig, type BulkRunState, loadBulkConfig, parseUsernamesList, saveBulkConfig } from "./components/BulkSenderModal";
 import { ScreenshotAiModal } from "./components/ScreenshotAiModal";
+import { WebSiteAiModal } from "./components/WebSiteAiModal";
+import { PanelProfilesModal, loadActivePanelId, loadPanelProfiles, saveActivePanelId } from "./components/PanelProfilesModal";
+import { ActiveLeadTask, TwoStepLeadWorkflow, WatchedLinkTask } from "./services/twoStepWorkflow";
+import {
+  type AccountHealthStatus,
+  isPrivacyPremiumError,
+  loadAccountHealthMap,
+  parseSpamBotText,
+  saveAccountHealthMap,
+} from "./services/accountHealthCheck";
+import { analyzeAndDraftReply, buildRecentTurns } from "./services/replyAdvisor";
+import { findImportedContact, normalizePhoneForPanel, splitFullName } from "./services/importedContactResolver";
+import { LinkVisitArtifactResult, runLinkVisitAutomation } from "./services/linkVisitAutomation";
 import { type Lang, tr } from "./i18n";
 import { AI_ANALYZER_CHAT_ID, AI_CHAT_ID, ChatList } from "./components/ChatList";
 import { ChatWindow } from "./components/ChatWindow";
@@ -100,6 +114,8 @@ function loadSavedPrefs(): AccountSettingsPrefs {
         screenshotAskAfterScript: true,
         screenshotFolderPath: "%USERPROFILE%\\Desktop\\tg-screenshots",
         screenshotDisabledScriptIds: [],
+        webSiteUrl: "https://www.google.com",
+        webSiteAiInstructions: "",
         ...JSON.parse(raw),
       };
     }
@@ -113,6 +129,8 @@ function loadSavedPrefs(): AccountSettingsPrefs {
     screenshotAskAfterScript: true,
     screenshotFolderPath: "%USERPROFILE%\\Desktop\\tg-screenshots",
     screenshotDisabledScriptIds: [],
+    webSiteUrl: "https://www.google.com",
+    webSiteAiInstructions: "",
   };
 }
 
@@ -289,6 +307,46 @@ function mergeMessages(existing: ChatMessage[], incoming: ChatMessage[]): ChatMe
   return Array.from(byId.values()).sort((a, b) => a.id - b.id);
 }
 
+const PANEL_CREDS_STORAGE_KEY = "bizgram_active_panel_creds_v1";
+
+interface SavedPanelCreds {
+  panelId?: string;
+  url?: string;
+  login: string;
+  password: string;
+}
+
+function loadSavedPanelCreds(): SavedPanelCreds {
+  try {
+    const raw = localStorage.getItem(PANEL_CREDS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        panelId: parsed.panelId || "",
+        url: parsed.url || "",
+        login: String(parsed.login || "").trim(),
+        password: String(parsed.password || "").trim(),
+      };
+    }
+  } catch {}
+  return { panelId: "", url: "", login: "", password: "" };
+}
+
+function getPanelCredentials(prefs: AccountSettingsPrefs) {
+  const panelUrl = prefs.webSiteUrl?.trim() || "https://egisz.pro/panel/login";
+  const instr = prefs.webSiteAiInstructions || "";
+  const loginMatch = instr.match(/логин\s*:\s*([^\r\n]+)/i);
+  const passMatch = instr.match(/пароль\s*:\s*([^\r\n]+)/i);
+  const saved = loadSavedPanelCreds();
+
+  return {
+    panelUrl,
+    loginVal: saved.login || (loginMatch ? loginMatch[1].trim() : ""),
+    passwordVal: saved.password || (passMatch ? passMatch[1].trim() : ""),
+  };
+}
+
+
 export default function App() {
   const [accounts, setAccounts] = useState<AccountInfo[]>([]);
   const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
@@ -298,11 +356,128 @@ export default function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [contactsOpen, setContactsOpen] = useState(false);
   const [quickScriptOpen, setQuickScriptOpen] = useState(false);
+  const [bulkSenderOpen, setBulkSenderOpen] = useState(false);
+  const [accountsRailCollapsed, setAccountsRailCollapsed] = useState<boolean>(() => localStorage.getItem("bizgram_rail_collapsed") === "1");
+  const [postLoginSecurityAccId, setPostLoginSecurityAccId] = useState<string | null>(null);
+  const prevAuthStatesRef = useRef<Record<string, string>>({});
+  const revokedHandledRef = useRef<Set<string>>(new Set());
+  const [bulkRunsByAccount, setBulkRunsByAccount] = useState<Record<string, BulkRunState>>({});
+  const bulkCancelRefs = useRef<Record<string, { cancelled: boolean }>>({});
   const [screenshotModalOpen, setScreenshotModalOpen] = useState(false);
+  const [webSiteModalOpen, setWebSiteModalOpen] = useState(false);
+  const [panelProfilesModalOpen, setPanelProfilesModalOpen] = useState(false);
+  const [leadTasks, setLeadTasks] = useState<ActiveLeadTask[]>([]);
+  const [activeLeadTask, setActiveLeadTask] = useState<ActiveLeadTask | null>(null);
+  const [watchedLinks, setWatchedLinks] = useState<WatchedLinkTask[]>([]);
+  const [linkVisitAlert, setLinkVisitAlert] = useState<(WatchedLinkTask & { artifact?: LinkVisitArtifactResult }) | null>(null);
+  const [stackCollapsed, setStackCollapsed] = useState<boolean>(false);
+  const [manualLinkModeByTask, setManualLinkModeByTask] = useState<Record<string, boolean>>({});
+  const [manualLinkInputByTask, setManualLinkInputByTask] = useState<Record<string, string>>({});
+  const capturedVisitIdsRef = useRef<Set<string>>(new Set());
+  const linkCheckBusyRef = useRef(false);
   const [screenshotCtx, setScreenshotCtx] = useState<ScreenshotPromptContext | null>(null);
+
+  const upsertLeadTask = (nextTask: ActiveLeadTask) => {
+    setActiveLeadTask(nextTask);
+    setLeadTasks((prev) => {
+      const idx = prev.findIndex((t) => t.id === nextTask.id);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = nextTask;
+        return copy;
+      }
+      return [...prev, nextTask];
+    });
+  };
+
+  const patchLeadTaskById = (taskId: string, updater: (prev: ActiveLeadTask) => ActiveLeadTask) => {
+    setActiveLeadTask((prev) => (prev && prev.id === taskId ? updater(prev) : prev));
+    setLeadTasks((prev) => prev.map((t) => (t.id === taskId ? updater(t) : t)));
+  };
+
+  const dismissLeadTaskById = (taskId: string) => {
+    setActiveLeadTask((prev) => (prev && prev.id === taskId ? null : prev));
+    setLeadTasks((prev) => prev.filter((t) => t.id !== taskId));
+  };
+
+  const checkWatchedLinksOnce = async (tasks: WatchedLinkTask[]) => {
+    if (linkCheckBusyRef.current || tasks.length === 0) return;
+    linkCheckBusyRef.current = true;
+    try {
+      const now = Date.now();
+      for (const task of tasks) {
+        if (now - task.startedAt > 30 * 60 * 1000) continue;
+        if (task.hasVisited && task.hasClicked) continue;
+        try {
+          const status = await TwoStepLeadWorkflow.checkLinkVisitStatus({
+            panelUrl: task.panelUrl,
+            loginVal: task.loginVal,
+            passwordVal: task.passwordVal,
+            targetLink: task.link,
+            targetPhone: task.phone,
+          });
+          if (status.has_visited || status.has_clicked) {
+            const newlyVisited = !task.hasVisited && status.has_visited;
+            const newlyClicked = !task.hasClicked && status.has_clicked;
+            const detectedAt = status.visited_at || new Date().toLocaleString("ru-RU");
+            const updated: WatchedLinkTask = {
+              ...task,
+              hasVisited: task.hasVisited || status.has_visited,
+              hasClicked: task.hasClicked || status.has_clicked,
+              visitedAt: status.visited_at ?? task.visitedAt ?? detectedAt,
+              clickedAt: status.clicked_at ?? task.clickedAt,
+            };
+            setWatchedLinks((prev) =>
+              prev.map((w) => (w.id === task.id ? updated : w))
+            );
+            if (newlyVisited || newlyClicked) {
+              let artifactRes: LinkVisitArtifactResult | undefined;
+              const artifactKey = `${updated.id}:${updated.hasClicked ? "clicked" : "visited"}`;
+              if (!capturedVisitIdsRef.current.has(artifactKey)) {
+                capturedVisitIdsRef.current.add(artifactKey);
+                const meta = chatContactMetaRef.current[`${updated.accountId}:${updated.chatId}`];
+                const baseFolder =
+                  prefsRef.current.screenshotFolderPath?.trim() ||
+                  "%USERPROFILE%\\Desktop\\tg-screenshots";
+                try {
+                  artifactRes = await runLinkVisitAutomation({
+                    task: updated,
+                    baseScreenshotFolder: baseFolder,
+                    username: meta?.username,
+                    onBeforeScreenshot: async () => {
+                      setActiveAccountId(updated.accountId);
+                      openAndLoadChat(updated.accountId, updated.chatId);
+                      await new Promise((r) => setTimeout(r, 450));
+                    },
+                  });
+                } catch (autoErr) {
+                  console.error("runLinkVisitAutomation error:", autoErr);
+                }
+              }
+              setLinkVisitAlert({ ...updated, artifact: artifactRes });
+            }
+          }
+        } catch (err) {
+          console.error("checkLinkVisitStatus error:", err);
+        }
+      }
+    } finally {
+      linkCheckBusyRef.current = false;
+    }
+  };
+
+  useEffect(() => {
+    const active = watchedLinks.filter((w) => !(w.hasVisited && w.hasClicked));
+    if (active.length === 0) return;
+    const timer = setInterval(() => {
+      void checkWatchedLinksOnce(active);
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [watchedLinks]);
 
   const triggerScreenshotPrompt = (ctx: ScreenshotPromptContext) => {
     if (prefsRef.current.screenshotAskAfterScript === false) return;
+    if (ctx.chatId === 777000 || ctx.chatId === 1271266957 || ctx.peerName === "Telegram") return;
     const disabled = prefsRef.current.screenshotDisabledScriptIds || [];
     if (ctx.scriptId && disabled.includes(ctx.scriptId)) return;
     setScreenshotCtx(ctx);
@@ -320,6 +495,7 @@ export default function App() {
   });
   const [previewChat, setPreviewChat] = useState<ChatSummary | null>(null);
   const [avatarUrls, setAvatarUrls] = useState<Record<number, string>>({});
+  const [avatarUrlsByAccount, setAvatarUrlsByAccount] = useState<Record<string, Record<number, string>>>({});
   const [usersByAccount, setUsersByAccount] = useState<Record<string, Record<number, UserProfileInfo>>>({});
   const [contactIdsByAccount, setContactIdsByAccount] = useState<Record<string, number[]>>({});
   const [stickersByAccount, setStickersByAccount] = useState<Record<string, StickerItem[]>>({});
@@ -335,6 +511,78 @@ export default function App() {
   const [userStatusByAccount, setUserStatusByAccount] = useState<Record<string, Record<number, string>>>({});
   const [connectionStates, setConnectionStates] = useState<Record<string, string>>({});
   const [ipGeoByAccount, setIpGeoByAccount] = useState<Record<string, { ip: string; country: string; country_code: string }>>({});
+  const [accountHealthByAccount, setAccountHealthByAccount] = useState<Record<string, AccountHealthStatus>>(() => loadAccountHealthMap());
+  const [checkingHealth, setCheckingHealth] = useState<boolean>(false);
+  const spamBotChatByAccountRef = useRef<Record<string, number>>({});
+  const pendingSendWaitersRef = useRef<Record<string, { resolve: (res: { ok: boolean; code?: number; message?: string; isPremium?: boolean }) => void }>>({});
+
+
+  const updateAccountHealth = (status: AccountHealthStatus) => {
+    setAccountHealthByAccount((prev) => {
+      const next = { ...prev, [status.accountId]: status };
+      saveAccountHealthMap(next);
+      return next;
+    });
+  };
+
+  const checkAccountHealth = async (accountId: string) => {
+    const extra = `health_spambot:${accountId}:${Date.now()}`;
+    setAccountHealthByAccount((prev) => {
+      const next: Record<string, AccountHealthStatus> = {
+        ...prev,
+        [accountId]: {
+          accountId,
+          state: "unknown" as const,
+          label: "ПРОВЕРКА...",
+          detail: "Запрашиваем @SpamBot...",
+          checkedAt: new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }),
+        },
+      };
+      saveAccountHealthMap(next);
+      return next;
+    });
+    await invoke("send_tdlib_request", {
+      accountId,
+      requestJson: JSON.stringify({
+        "@type": "searchPublicChat",
+        username: "SpamBot",
+        "@extra": extra,
+      }),
+    }).catch((e) => {
+      updateAccountHealth({
+        accountId,
+        state: "unavailable",
+        label: "НЕДОСТУПЕН",
+        detail: String(e),
+        checkedAt: new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }),
+      });
+    });
+  };
+
+  const checkAllAccountsHealth = async (targetAccountId?: string) => {
+    setCheckingHealth(true);
+    try {
+      const list = targetAccountId
+        ? accounts.filter((a) => a.account_id === targetAccountId)
+        : accounts;
+      for (const acc of list) {
+        if (acc.auth_state !== "authorizationStateReady") {
+          updateAccountHealth({
+            accountId: acc.account_id,
+            state: "unavailable",
+            label: "НЕ АВТОР.",
+            detail: `Состояние: ${acc.auth_state}`,
+            checkedAt: new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }),
+          });
+          continue;
+        }
+        await checkAccountHealth(acc.account_id);
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    } finally {
+      setTimeout(() => setCheckingHealth(false), 1800);
+    }
+  };
 
   const refreshIpGeo = (accountId: string) => {
     invoke<{ ip: string; country: string; country_code: string }>("check_account_ip_geo", {
@@ -375,6 +623,8 @@ export default function App() {
   messagesByChatRef.current = messagesByChat;
   const meByAccountRef = useRef(meByAccount);
   meByAccountRef.current = meByAccount;
+  const usersByAccountRef = useRef(usersByAccount);
+  usersByAccountRef.current = usersByAccount;
   chatsByAccountRef.current = chatsByAccount;
 
   const updatePrefs = (next: AccountSettingsPrefs) => {
@@ -386,7 +636,8 @@ export default function App() {
   prefsRef.current = prefs;
   const searchIdsRef = useRef<Set<number>>(new Set());
   const pendingPhonesRef = useRef<Record<string, string>>({});
-  const pendingQuickSendRef = useRef<Record<string, { accountId: string; text: string; username: string; scriptId?: string; scriptName?: string }>>({});
+  const pendingQuickSendRef = useRef<Record<string, { accountId: string; text: string; username: string; scriptId?: string; scriptName?: string; silent?: boolean; onResult?: (ok: boolean, errMsg?: string) => void }>>({});
+  const chatContactMetaRef = useRef<Record<string, { username?: string; fullName?: string; phone?: string }>>({});
   const restoredRef = useRef(false);
   const repliedMsgIdsRef = useRef<Set<number>>(new Set());
   const locallyDeletedIdsRef = useRef<Set<number>>(new Set());
@@ -404,6 +655,10 @@ export default function App() {
       const b64 = await invoke<string>("read_local_file_base64", { path });
       const dataUrl = `data:${mime};base64,${b64}`;
       setAvatarUrls((prev) => ({ ...prev, [fileId]: dataUrl }));
+      setAvatarUrlsByAccount((prev) => ({
+        ...prev,
+        [accountId]: { ...(prev[accountId] || {}), [fileId]: dataUrl },
+      }));
       setMessagesByChat((prev) => {
         const next = { ...prev };
         for (const key of Object.keys(next)) {
@@ -472,7 +727,7 @@ export default function App() {
     setShowBotPanel(false);
     setActiveChatId(chatId);
     setPeerProfile(null);
-    if (prefsRef.current.markReadOnOpen && chatId !== -999001 && chatId !== -999002 && chatId !== -999003) {
+    if (prefsRef.current.markReadOnOpen && !prefsRef.current.ghostMode && chatId !== -999001 && chatId !== -999002 && chatId !== -999003) {
       setChatsByAccount((prev) => ({
         ...prev,
         [accountId]: (prev[accountId] || []).map((c) =>
@@ -548,11 +803,64 @@ export default function App() {
         if (extra.startsWith("quick_send:") && pendingQuickSendRef.current[extra]) {
           const item = pendingQuickSendRef.current[extra];
           delete pendingQuickSendRef.current[extra];
-          alert(`Не удалось найти @${item.username}: ${payload.message}`);
+          if (item.onResult) item.onResult(false, payload.message);
+          if (!item.silent) {
+            alert(`Не удалось найти @${item.username}: ${payload.message}`);
+          }
         } else if (payload.message === "FRESH_RESET_AUTHORISATION_FORBIDDEN") {
           alert("Telegram запрещает завершать другие сессии первые ~24 часа после входа с нового устройства. Попробуйте позже.");
+        } else if (
+          payload.code === 401 ||
+          /SESSION_REVOKED|AUTH_KEY_UNREGISTERED|USER_DEACTIVATED|AUTH_KEY_DUPLICATED/i.test(String(payload.message || ""))
+        ) {
+          if (!revokedHandledRef.current.has(account_id)) {
+            revokedHandledRef.current.add(account_id);
+            const saved = loadSavedAccounts().filter((a) => a.accountId !== account_id);
+            localStorage.setItem(SAVED_ACCOUNTS_KEY, JSON.stringify(saved));
+            invoke("stop_account", { accountId: account_id }).catch(() => {});
+            setAccounts((prev) => {
+              const next = prev.filter((a) => a.account_id !== account_id);
+              setActiveAccountId((cur) => (cur === account_id ? (next[0]?.account_id || null) : cur));
+              return next;
+            });
+            setToast({
+              accountId: account_id,
+              chatId: 0,
+              title: `⚠️ Аккаунт ${account_id} удалён`,
+              text: "Сессия была отозвана или аккаунт отключён.",
+            });
+            setTimeout(() => setToast(null), 5000);
+          }
+        } else if (payload.code === 500 && String(payload.message || "").includes("Request aborted")) {
+          // тихо игнорируем отменённые запросы при закрытии/переключении сессии
         } else if (payload.code >= 400) {
-          alert(`Telegram (${payload.code}): ${payload.message}`);
+          const msgStr = String(payload.message || "");
+          const isFlood = /FLOOD_WAIT|FLOOD_PREMIUM_WAIT/i.test(msgStr);
+          const isFrozen = /FROZEN|USER_DEACTIVATED|ACCOUNT_RESTRICTED/i.test(msgStr);
+          if (isFlood || isFrozen) {
+            updateAccountHealth({
+              accountId: account_id,
+              state: isFrozen ? "frozen" : "flood_wait",
+              label: isFrozen ? "МОРОЗ" : "FLOOD WAIT",
+              detail: msgStr,
+              checkedAt: new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }),
+            });
+          }
+          if (extra.startsWith("health_spambot:")) {
+            updateAccountHealth({
+              accountId: account_id,
+              state: isFrozen ? "frozen" : "unavailable",
+              label: isFrozen ? "МОРОЗ" : "НЕДОСТУПЕН",
+              detail: msgStr || "SpamBot недоступен",
+              checkedAt: new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }),
+            });
+          } else if (isPrivacyPremiumError(payload.code, msgStr)) {
+            console.warn(`[${account_id}] Suppressed PRIVACY_PREMIUM_REQUIRED popup:`, msgStr);
+          } else if (/user not found|username_not_occupied|username_invalid|chat not found|peer_id_invalid/i.test(msgStr)) {
+            console.warn(`[${account_id}] Suppressed non-fatal TDLib lookup error (${payload.code}): ${msgStr}`);
+          } else {
+            alert(`Telegram (${payload.code}): ${payload.message}`);
+          }
         }
       }
 
@@ -564,7 +872,43 @@ export default function App() {
       }
 
       if (type === "updateMessageSendFailed") {
-        alert(`Ошибка отправки (${payload.error?.code}): ${payload.error?.message}`);
+        const failedCode = Number(payload.error?.code || 0);
+        const failedMsg = String(payload.error?.message || "");
+        const isPrem = isPrivacyPremiumError(failedCode, failedMsg);
+        const waiterKey = `${account_id}:${payload.message?.chat_id || ""}:${payload.old_message_id || ""}`;
+        const chatWaiterPrefix = `${account_id}:${payload.message?.chat_id || ""}:`;
+        let matchedKey: string | undefined;
+        if (pendingSendWaitersRef.current[waiterKey]) {
+          matchedKey = waiterKey;
+        } else {
+          matchedKey = Object.keys(pendingSendWaitersRef.current).find((k) => k.startsWith(chatWaiterPrefix));
+        }
+        if (matchedKey && pendingSendWaitersRef.current[matchedKey]) {
+          const w = pendingSendWaitersRef.current[matchedKey];
+          delete pendingSendWaitersRef.current[matchedKey];
+          w.resolve({ ok: false, code: failedCode, message: failedMsg, isPremium: isPrem });
+          return;
+        }
+        if (/FLOOD_WAIT|FROZEN|USER_DEACTIVATED/i.test(failedMsg)) {
+          updateAccountHealth({
+            accountId: account_id,
+            state: /FROZEN|USER_DEACTIVATED/i.test(failedMsg) ? "frozen" : "flood_wait",
+            label: /FROZEN|USER_DEACTIVATED/i.test(failedMsg) ? "МОРОЗ" : "FLOOD WAIT",
+            detail: failedMsg,
+            checkedAt: new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }),
+          });
+        }
+        if (isPrem) {
+          setToast({
+            accountId: account_id,
+            chatId: Number(payload.message?.chat_id || 0),
+            title: "⏭ Пропуск (только Premium)",
+            text: "Собеседник принимает сообщения только от Telegram Premium.",
+          });
+          setTimeout(() => setToast(null), 3500);
+          return;
+        }
+        alert(`Ошибка отправки (${failedCode}): ${failedMsg}`);
       }
 
       if (type === "updateMessageSendSucceeded" && payload.message) {
@@ -601,7 +945,26 @@ export default function App() {
             }).catch(console.error);
           }
         }
+        const prevAuth = prevAuthStatesRef.current[account_id];
+        prevAuthStatesRef.current[account_id] = authType || "";
         if (authType === "authorizationStateReady") {
+          if (
+            prevAuth === "authorizationStateWaitCode" ||
+            prevAuth === "authorizationStateWaitPassword" ||
+            prevAuth === "authorizationStateWaitPhoneNumber"
+          ) {
+            setPostLoginSecurityAccId(account_id);
+          }
+          if (prefsRef.current.ghostMode) {
+            invoke("send_tdlib_request", {
+              accountId: account_id,
+              requestJson: JSON.stringify({
+                "@type": "setOption",
+                name: "online",
+                value: { "@type": "optionValueBoolean", value: false },
+              }),
+            }).catch(() => {});
+          }
           invoke("send_tdlib_request", {
             accountId: account_id,
             requestJson: JSON.stringify({
@@ -870,13 +1233,88 @@ export default function App() {
         }
 
         const chatExtra = typeof payload["@extra"] === "string" ? payload["@extra"] : "";
+        if (type === "chat" && chatExtra.startsWith("health_spambot:")) {
+          spamBotChatByAccountRef.current[account_id] = chat.id;
+          const histExtra = `health_spambot_hist:${account_id}:${chat.id}`;
+          invoke("send_tdlib_request", {
+            accountId: account_id,
+            requestJson: JSON.stringify({
+              "@type": "getChatHistory",
+              chat_id: chat.id,
+              from_message_id: 0,
+              offset: 0,
+              limit: 8,
+              only_local: false,
+              "@extra": histExtra,
+            }),
+          }).catch(console.error);
+          if (!lastMsgText) {
+            invoke("send_tdlib_request", {
+              accountId: account_id,
+              requestJson: JSON.stringify({
+                "@type": "sendMessage",
+                chat_id: chat.id,
+                input_message_content: {
+                  "@type": "inputMessageText",
+                  text: { "@type": "formattedText", text: "/start" },
+                },
+              }),
+            }).catch(console.error);
+          } else {
+            updateAccountHealth(parseSpamBotText(account_id, lastMsgText, chat.id));
+          }
+        }
         if (type === "chat" && chatExtra.startsWith("quick_send:") && pendingQuickSendRef.current[chatExtra]) {
           const qs = pendingQuickSendRef.current[chatExtra];
           delete pendingQuickSendRef.current[chatExtra];
           userInteractedChatsRef.current.add(`${account_id}:${chat.id}`);
+          const matchedDb = findImportedContact({
+            accountId: qs.accountId,
+            username: qs.username,
+            displayName: summary.title,
+          });
+          const normalizedPhone = normalizePhoneForPanel(matchedDb?.phone);
+          chatContactMetaRef.current[`${account_id}:${chat.id}`] = {
+            username: qs.username,
+            fullName: matchedDb?.fullName || summary.title,
+            phone: normalizedPhone || matchedDb?.phone || "",
+          };
+          const renamedTitle = matchedDb?.fullName?.trim() || summary.title;
+          const updatedSummary: ChatSummary = { ...summary, title: renamedTitle };
+          knownChatsRef.current[`${account_id}:${chat.id}`] = updatedSummary;
           setChatsByAccount((prev) => {
             const existing = (prev[account_id] || []).filter((c) => c.id !== chat.id);
-            return { ...prev, [account_id]: [...existing, summary] };
+            return { ...prev, [account_id]: [...existing, updatedSummary] };
+          });
+          if (matchedDb?.fullName?.trim() && userId) {
+            const { firstName, lastName } = splitFullName(matchedDb.fullName);
+            invoke("send_tdlib_request", {
+              accountId: qs.accountId,
+              requestJson: JSON.stringify({
+                "@type": "addContact",
+                contact: {
+                  "@type": "contact",
+                  phone_number: normalizedPhone || matchedDb.phone || "",
+                  first_name: firstName || matchedDb.fullName.trim(),
+                  last_name: lastName,
+                  user_id: userId,
+                  vcard: "",
+                },
+                share_phone_number: false,
+              }),
+            }).catch(console.error);
+          }
+          const waiterKey = `${qs.accountId}:${chat.id}:${Date.now()}`;
+          const sendWaitPromise = new Promise<{ ok: boolean; isPremium?: boolean; message?: string }>((resolve) => {
+            pendingSendWaitersRef.current[waiterKey] = {
+              resolve: (r) => resolve({ ok: r.ok, isPremium: r.isPremium, message: r.message }),
+            };
+            setTimeout(() => {
+              if (pendingSendWaitersRef.current[waiterKey]) {
+                delete pendingSendWaitersRef.current[waiterKey];
+                resolve({ ok: true });
+              }
+            }, 2200);
           });
           invoke("send_tdlib_request", {
             accountId: qs.accountId,
@@ -889,26 +1327,37 @@ export default function App() {
               },
             }),
           })
-            .then(() => {
-              openAndLoadChat(qs.accountId, chat.id, summary.userId);
-              setToast({
-                accountId: qs.accountId,
-                chatId: chat.id,
-                title: `🚀 Отправлено @${qs.username}`,
-                text: qs.text,
-              });
-              setTimeout(() => setToast(null), 4000);
-              triggerScreenshotPrompt({
-                accountId: qs.accountId,
-                chatId: chat.id,
-                peerName: summary.title || `@${qs.username}`,
-                scriptId: qs.scriptId,
-                scriptName: qs.scriptName || "Быстрая отправка",
-                replyText: qs.text,
-                triggeredAt: new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }),
-              });
+            .then(async () => {
+              const outcome = await sendWaitPromise;
+              if (!outcome.ok) {
+                if (qs.onResult) qs.onResult(false, outcome.isPremium ? "PRIVACY_PREMIUM_REQUIRED" : (outcome.message || "Ошибка отправки"));
+                return;
+              }
+              if (qs.onResult) qs.onResult(true);
+              if (!qs.silent) {
+                openAndLoadChat(qs.accountId, chat.id, summary.userId);
+                setToast({
+                  accountId: qs.accountId,
+                  chatId: chat.id,
+                  title: `🚀 Отправлено @${qs.username}`,
+                  text: qs.text,
+                });
+                setTimeout(() => setToast(null), 4000);
+                triggerScreenshotPrompt({
+                  accountId: qs.accountId,
+                  chatId: chat.id,
+                  peerName: summary.title || `@${qs.username}`,
+                  scriptId: qs.scriptId,
+                  scriptName: qs.scriptName || "Быстрая отправка",
+                  replyText: qs.text,
+                  triggeredAt: new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }),
+                });
+              }
             })
-            .catch(console.error);
+            .catch((e) => {
+              if (qs.onResult) qs.onResult(false, String(e));
+              else console.error(e);
+            });
         } else if (type === "chat" && searchIdsRef.current.has(chat.id)) {
           setSearchResultsByAccount((prev) => {
             const existing = (prev[account_id] || []).filter((c) => c.id !== chat.id);
@@ -1073,6 +1522,16 @@ export default function App() {
 
       if (type === "messages" && Array.isArray(payload.messages)) {
         const extra = typeof payload["@extra"] === "string" ? payload["@extra"] : "";
+        if (extra.startsWith("health_spambot_hist:") && payload.messages.length > 0) {
+          const incomingSpamText = payload.messages
+            .filter((m: any) => !m.is_outgoing)
+            .map((m: any) => m.content?.text?.text || "")
+            .filter(Boolean)
+            .join(" \n ");
+          if (incomingSpamText) {
+            updateAccountHealth(parseSpamBotText(account_id, incomingSpamText, payload.messages[0].chat_id));
+          }
+        }
         if (payload.messages.length > 0) {
           const chatId = payload.messages[0].chat_id;
           const key = `${account_id}:${chatId}`;
@@ -1184,7 +1643,7 @@ export default function App() {
               text: parsed.text || "Вложение",
             });
             setTimeout(() => setToast(null), 4500);
-          } else if (prefsRef.current.markReadOnOpen) {
+          } else if (prefsRef.current.markReadOnOpen && !prefsRef.current.ghostMode) {
             invoke("send_tdlib_request", {
               accountId: account_id,
               requestJson: JSON.stringify({
@@ -1200,17 +1659,30 @@ export default function App() {
         const mySelfId = meByAccountRef.current[account_id]?.id;
         if (
           !msg.is_outgoing &&
-          isFresh &&
+          spamBotChatByAccountRef.current[account_id] &&
+          msg.chat_id === spamBotChatByAccountRef.current[account_id] &&
+          msg.content?.text?.text
+        ) {
+          updateAccountHealth(parseSpamBotText(account_id, msg.content.text.text, msg.chat_id));
+        }
+        const incomingRawText = String(msg.content?.text?.text || msg.content?.caption?.text || "");
+        const isWithinStopWordWindow = !msg.date || Math.abs(Date.now() / 1000 - msg.date) < 86400;
+        if (
+          !msg.is_outgoing &&
+          isWithinStopWordWindow &&
+          !repliedMsgIdsRef.current.has(msg.id) &&
           msg.chat_id > 0 &&
           msg.chat_id !== mySelfId &&
-          msg.content?.text?.text &&
+          msg.chat_id !== 777000 &&
+          msg.chat_id !== 1271266957 &&
+          incomingRawText.trim().length > 0 &&
           prefsRef.current.autoDeleteOnAbuse !== false
         ) {
-          const lowerIncoming = msg.content.text.text.toLowerCase();
+          const lowerIncoming = incomingRawText.toLowerCase().replace(/ё/g, "е").replace(/\s+/g, " ").trim();
           const keywords = (prefsRef.current.abuseKeywords || DEFAULT_ABUSE_KEYWORDS)
-            .split(",")
-            .map((w) => w.trim().toLowerCase())
-            .filter((w) => w.length >= 3);
+            .split(/[,;\n]+/)
+            .map((w) => w.trim().toLowerCase().replace(/ё/g, "е"))
+            .filter((w) => w.length >= 2);
           const matchedAbuse = keywords.find((kw) => lowerIncoming.includes(kw));
           if (matchedAbuse) {
             repliedMsgIdsRef.current.add(msg.id);
@@ -1235,6 +1707,16 @@ export default function App() {
             if (activeChatIdRef.current === msg.chat_id) {
               setActiveChatId(null);
             }
+            // Блокируем пользователя
+            invoke("send_tdlib_request", {
+              accountId: account_id,
+              requestJson: JSON.stringify({
+                "@type": "setMessageSenderBlockList",
+                sender_id: { "@type": "messageSenderUser", user_id: msg.chat_id },
+                block_list: { "@type": "blockListMain" },
+              }),
+            }).catch(console.error);
+            // Удаляем чат
             invoke("send_tdlib_request", {
               accountId: account_id,
               requestJson: JSON.stringify({
@@ -1245,14 +1727,22 @@ export default function App() {
               }),
             }).catch(console.error);
 
+            setToast({
+              accountId: account_id,
+              chatId: 0,
+              title: `🚫 Стоп-слово: ${matchedAbuse}`,
+              text: `${peerLabel} заблокирован и чат удалён.`,
+            });
+            setTimeout(() => setToast(null), 5000);
+
             setBotLogs((prev) => [
               {
                 timestamp: new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
                 user: `${account_id} ← ${peerLabel}`,
-                message: msg.content.text.text,
+                message: incomingRawText,
                 matched_script: "__abuse_autodelete__",
                 confidence: 1,
-                status: `🗑 Чат удалён (триггер: ${matchedAbuse})`,
+                status: `🚫 Заблокирован и удалён (стоп-слово: ${matchedAbuse})`,
               },
               ...prev,
             ].slice(0, 50));
@@ -1282,6 +1772,8 @@ export default function App() {
           isFresh &&
           msg.chat_id > 0 &&
           msg.chat_id !== mySelfId &&
+          msg.chat_id !== 777000 &&
+          msg.chat_id !== 1271266957 &&
           msg.content?.text?.text &&
           !repliedMsgIdsRef.current.has(msg.id)
         ) {
@@ -1306,8 +1798,179 @@ export default function App() {
           ])
             .then(([res, cfg]) => {
               const reply = res.final_reply;
+              const isExcludedChat =
+                msg.chat_id === 777000 ||
+                msg.chat_id === 1271266957 ||
+                (msg.chat_id <= -999001 && msg.chat_id >= -999003);
+              const isTwoStepTarget =
+                !isExcludedChat &&
+                TwoStepLeadWorkflow.shouldIntercept(
+                  res.matched_script_name,
+                  reply || res.exact_reply,
+                  incomingText
+                );
               const passed85 = res.confidence >= 0.85 || Boolean(res.blocked_by_guard);
-              const willAutoSend = Boolean(prefsRef.current.aiAutoReplyPrivate && reply && passed85);
+              const willAutoSend = Boolean(
+                !isTwoStepTarget && prefsRef.current.aiAutoReplyPrivate && reply && passed85
+              );
+
+              if (isTwoStepTarget && !res.blocked_by_guard) {
+                const meta = chatContactMetaRef.current[`${account_id}:${msg.chat_id}`];
+                const userInfo = usersByAccountRef.current[account_id]?.[msg.chat_id];
+                const resolvedUsername = meta?.username || peerChat?.username || userInfo?.username;
+                const displayCandidates = [
+                  meta?.fullName,
+                  peerChat?.title,
+                  [userInfo?.first_name, userInfo?.last_name].filter(Boolean).join(" "),
+                  [userInfo?.last_name, userInfo?.first_name].filter(Boolean).join(" "),
+                  peerLabel,
+                ].filter((v): v is string => Boolean(v && v.trim()));
+
+                let dbContact = null as ReturnType<typeof findImportedContact>;
+                for (const candidateName of displayCandidates) {
+                  dbContact = findImportedContact({
+                    accountId: account_id,
+                    username: resolvedUsername,
+                    displayName: candidateName,
+                  });
+                  if (dbContact?.phone) break;
+                }
+
+                const autoPhone = normalizePhoneForPanel(
+                  dbContact?.phone || meta?.phone || userInfo?.phone_number || ""
+                );
+                const resolvedPeerName =
+                  dbContact?.fullName?.trim() || meta?.fullName?.trim() || peerLabel;
+
+                if (typeof console !== "undefined") {
+                  console.info("[LeadPhoneLookup]", {
+                    account_id,
+                    chat_id: msg.chat_id,
+                    resolvedUsername,
+                    displayCandidates,
+                    foundPhone: autoPhone || "(empty)",
+                  });
+                }
+                const taskId = `${account_id}:${msg.chat_id}:${msg.id}`;
+                const baseText = reply || res.exact_reply || "";
+
+                if (autoPhone && /^\+?\d{10,15}$/.test(autoPhone)) {
+                  upsertLeadTask({
+                    id: taskId,
+                    accountId: account_id,
+                    chatId: msg.chat_id,
+                    peerName: resolvedPeerName,
+                    incomingText,
+                    scriptId: res.matched_script_id || "",
+                    scriptName: res.matched_script_name || "Целевой скрипт",
+                    baseScriptText: baseText,
+                    stage: "generating_link",
+                    phoneInput: autoPhone,
+                  });
+
+                  void (async () => {
+                    try {
+                     const { panelUrl, loginVal, passwordVal } = getPanelCredentials(prefsRef.current);
+
+                      const link = await TwoStepLeadWorkflow.generateLinkOnPanel({
+                        panelUrl,
+                        loginVal,
+                        passwordVal,
+                        phoneNumber: autoPhone,
+                        fullName: resolvedPeerName,
+                        panelInstructions: prefsRef.current.webSiteAiInstructions || "",
+                      } as any);
+                      let composed = TwoStepLeadWorkflow.composeScriptWithLink(baseText, link);
+                      try {
+                        const paraphrased = await invoke<string>("ai_assistant_chat", {
+                          userMessage: `Перефразируй этот текст скрипта естественно и вежливо, сохранив ссылку ${link} и весь смысл без изменений. Верни ТОЛЬКО готовый текст:\n\n${composed}`,
+                          history: [],
+                          includeScripts: false,
+                        });
+                        if (paraphrased && paraphrased.includes(link) && !paraphrased.startsWith("⚠️")) {
+                          composed = paraphrased.trim();
+                        }
+                      } catch {}
+
+                      upsertLeadTask({
+                        id: taskId,
+                        accountId: account_id,
+                        chatId: msg.chat_id,
+                        peerName: resolvedPeerName,
+                        incomingText,
+                        scriptId: res.matched_script_id || "",
+                        scriptName: res.matched_script_name || "Целевой скрипт",
+                        baseScriptText: baseText,
+                        stage: "sending",
+                        phoneInput: autoPhone,
+                        generatedLink: link,
+                        finalComposedText: composed,
+                      });
+
+                      await invoke("send_tdlib_request", {
+                        accountId: account_id,
+                        requestJson: JSON.stringify({
+                          "@type": "sendMessage",
+                          chat_id: msg.chat_id,
+                          input_message_content: {
+                            "@type": "inputMessageText",
+                            text: { "@type": "formattedText", text: composed },
+                          },
+                        }),
+                      });
+
+                      setWatchedLinks((prev) => [
+                        {
+                          id: taskId,
+                          accountId: account_id,
+                          chatId: msg.chat_id,
+                          peerName: resolvedPeerName,
+                          phone: autoPhone,
+                          link,
+                          panelUrl,
+                          loginVal,
+                          passwordVal,
+                          scriptId: res.matched_script_id || "",
+                          scriptName: res.matched_script_name || "Целевой скрипт",
+                          sentText: composed,
+                          startedAt: Date.now(),
+                          hasVisited: false,
+                          hasClicked: false,
+                        },
+                        ...prev.filter((w) => w.id !== taskId),
+                      ].slice(0, 10));
+
+                      dismissLeadTaskById(taskId);
+                      setToast({
+                        accountId: account_id,
+                        chatId: msg.chat_id,
+                        title: "🚀 Скрипт со ссылкой отправлен",
+                        text: `${resolvedPeerName} (${autoPhone}) — ссылка создана и отправлена.`,
+                      });
+                      setTimeout(() => setToast(null), 4000);
+                    } catch (e: any) {
+                      patchLeadTaskById(taskId, (prev) => ({
+                        ...prev,
+                        stage: "awaiting_phone",
+                        errorMsg: String(e),
+                      }));
+                    }
+                  })();
+                } else {
+                  upsertLeadTask({
+                    id: taskId,
+                    accountId: account_id,
+                    chatId: msg.chat_id,
+                    peerName: resolvedPeerName,
+                    incomingText,
+                    scriptId: res.matched_script_id || "",
+                    scriptName: res.matched_script_name || "Целевой скрипт",
+                    baseScriptText: baseText,
+                    stage: "awaiting_phone",
+                    phoneInput: autoPhone,
+                  });
+                }
+              }
 
               if (prefsRef.current.aiAutoAnalyzeIncoming !== false) {
                 const analyzerKey = `${account_id}:${AI_ANALYZER_CHAT_ID}`;
@@ -1381,6 +2044,7 @@ export default function App() {
                     }),
                   })
                     .then(() => {
+                      if (res.blocked_by_guard) return;
                       triggerScreenshotPrompt({
                         accountId: account_id,
                         chatId: msg.chat_id,
@@ -1425,6 +2089,7 @@ export default function App() {
     setProxyConfigsByAccount((prev) => ({ ...prev, [accountId]: proxy }));
     await refreshAccounts();
     setActiveAccountId(accountId);
+    setActiveChatId(null);
   };
 
   const activeAccount = accounts.find((a) => a.account_id === activeAccountId) || null;
@@ -1453,15 +2118,190 @@ export default function App() {
 
   const settingsAccount = accounts.find((a) => a.account_id === settingsAccountId) || null;
 
+  const stopBulkForAccount = (accId: string) => {
+    if (bulkCancelRefs.current[accId]) {
+      bulkCancelRefs.current[accId].cancelled = true;
+    }
+    setBulkRunsByAccount((prev) => {
+      const cur = prev[accId];
+      if (!cur) return prev;
+      return {
+        ...prev,
+        [accId]: {
+          ...cur,
+          running: false,
+          countdownSec: 0,
+          logs: [...cur.logs, "⏹ Остановлено пользователем"],
+        },
+      };
+    });
+  };
+
+  const startBulkForAccount = async (
+    accId: string,
+    cfg: BulkAccountConfig,
+    script: { id: string; name: string; response_text: string }
+  ) => {
+    const queue = parseUsernamesList(cfg.usernamesText);
+    if (queue.length === 0) return;
+
+    const cancelToken = { cancelled: false };
+    bulkCancelRefs.current[accId] = cancelToken;
+
+    setBulkRunsByAccount((prev) => ({
+      ...prev,
+      [accId]: {
+        running: true,
+        total: queue.length,
+        sent: 0,
+        failed: 0,
+        currentUsername: queue[0],
+        countdownSec: 0,
+        logs: [`▶ Старт рассылки (${queue.length} юзеров, задержка ${cfg.delayMinSec}–${cfg.delayMaxSec} сек)`],
+      },
+    }));
+
+    const appendLog = (msg: string, patch?: Partial<BulkRunState>) => {
+      setBulkRunsByAccount((prev) => {
+        const cur = prev[accId] || { running: true, total: queue.length, sent: 0, failed: 0, logs: [] };
+        return {
+          ...prev,
+          [accId]: {
+            ...cur,
+            ...patch,
+            logs: [...cur.logs, msg],
+          },
+        };
+      });
+    };
+
+    let sentCount = 0;
+    let failedCount = 0;
+
+    for (let i = 0; i < queue.length; i++) {
+      if (cancelToken.cancelled) break;
+      const username = queue[i];
+      setBulkRunsByAccount((prev) => ({
+        ...prev,
+        [accId]: { ...(prev[accId] || { running: true, total: queue.length, sent: sentCount, failed: failedCount, logs: [] }), currentUsername: username, countdownSec: 0 },
+      }));
+
+      let finalText = script.response_text;
+      if (cfg.paraphrase) {
+        try {
+          const aiPromise = invoke<string>("ai_assistant_chat", {
+            userMessage: `Перефразируй этот текст скрипта естественно и вежливо для первого сообщения человеку, сохранив 100% смысла, цифр и ссылок.${cfg.aiInstruction?.trim() ? `\nДополнительная инструкция: ${cfg.aiInstruction.trim()}` : ""} Верни ТОЛЬКО готовый текст сообщения без пояснений:\n\n${script.response_text}`,
+            history: [],
+            includeScripts: false,
+          });
+          const timeoutPromise = new Promise<string>((_, reject) =>
+            setTimeout(() => reject(new Error("AI timeout")), 8000)
+          );
+          const candidate = (await Promise.race([aiPromise, timeoutPromise])).trim();
+          const isErrorLike =
+            !candidate ||
+            candidate.startsWith("⚠️") ||
+            candidate.startsWith("Ошибка") ||
+            (script.response_text.trim().length > 40 && candidate.length < script.response_text.trim().length * 0.35);
+          finalText = isErrorLike ? script.response_text : candidate;
+        } catch {
+          finalText = script.response_text;
+        }
+      }
+
+      if (cancelToken.cancelled) break;
+
+      const sendOutcome = await new Promise<{ ok: boolean; err?: string }>((resolve) => {
+        const extra = `quick_send:bulk_${accId}_${Date.now()}_${i}`;
+        const timer = setTimeout(() => {
+          delete pendingQuickSendRef.current[extra];
+          resolve({ ok: false, err: "Таймаут ответа Telegram" });
+        }, 12000);
+
+        pendingQuickSendRef.current[extra] = {
+          accountId: accId,
+          text: finalText.trim() || script.response_text,
+          username,
+          scriptId: script.id,
+          scriptName: script.name,
+          silent: true,
+          onResult: (ok, errMsg) => {
+            clearTimeout(timer);
+            resolve({ ok, err: errMsg });
+          },
+        };
+
+        invoke("send_tdlib_request", {
+          accountId: accId,
+          requestJson: JSON.stringify({
+            "@type": "searchPublicChat",
+            username,
+            "@extra": extra,
+          }),
+        }).catch((e) => {
+          clearTimeout(timer);
+          delete pendingQuickSendRef.current[extra];
+          resolve({ ok: false, err: String(e) });
+        });
+      });
+
+      if (sendOutcome.ok) {
+        sentCount++;
+        // Remove sent username from saved config so it won't be messaged again
+        const curCfg = loadBulkConfig(accId);
+        const remaining = parseUsernamesList(curCfg.usernamesText).filter(
+          (u) => u.toLowerCase() !== username.toLowerCase()
+        );
+        saveBulkConfig(accId, {
+          ...curCfg,
+          usernamesText: remaining.map((u) => `@${u}`).join("\n"),
+        });
+        appendLog(`[${i + 1}/${queue.length}] ✅ @${username} — отправлено`, { sent: sentCount });
+      } else if (String(sendOutcome.err || "").includes("PRIVACY_PREMIUM_REQUIRED")) {
+        failedCount++;
+        appendLog(`[${i + 1}/${queue.length}] ⏭ @${username} — пропуск (только Premium, идём дальше)`, { failed: failedCount });
+      } else {
+        failedCount++;
+        appendLog(`[${i + 1}/${queue.length}] ❌ @${username} — ${sendOutcome.err || "не найден"}`, { failed: failedCount });
+      }
+
+      if (i < queue.length - 1 && !cancelToken.cancelled) {
+        const span = Math.max(0, cfg.delayMaxSec - cfg.delayMinSec);
+        const waitSec = cfg.delayMinSec + (span > 0 ? Math.floor(Math.random() * (span + 1)) : 0);
+        for (let s = waitSec; s > 0; s--) {
+          if (cancelToken.cancelled) break;
+          setBulkRunsByAccount((prev) => ({
+            ...prev,
+            [accId]: { ...(prev[accId] || { running: true, total: queue.length, sent: sentCount, failed: failedCount, logs: [] }), countdownSec: s },
+          }));
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+      }
+    }
+
+    if (!cancelToken.cancelled) {
+      appendLog(`🏁 Готово! Отправлено: ${sentCount}, ошибок: ${failedCount}`, {
+        running: false,
+        countdownSec: 0,
+      });
+    }
+  };
+
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${accountsRailCollapsed ? "rail-collapsed" : ""}`}>
       <AccountSwitcher
         accounts={accounts}
         activeAccountId={activeAccountId}
         proxyConfigs={proxyConfigsByAccount}
         connectionStates={connectionStates}
         ipGeoByAccount={ipGeoByAccount}
-        onSelect={setActiveAccountId}
+        onSelect={(id) => {
+          setActiveAccountId(id);
+          const target = accounts.find((a) => a.account_id === id);
+          if (target && target.auth_state !== "authorizationStateReady") {
+            setActiveChatId(null);
+          }
+        }}
         onAddAccount={handleAddAccount}
         onOpenAccountSettings={(id) => {
           setSettingsInitialTab("profile");
@@ -1471,6 +2311,12 @@ export default function App() {
         onOpenBotStudio={() => setShowBotPanel(true)}
         openAddTrigger={openAddTrigger}
         lang={lang}
+        collapsed={accountsRailCollapsed}
+        onToggleCollapse={() => {
+          const next = !accountsRailCollapsed;
+          setAccountsRailCollapsed(next);
+          localStorage.setItem("bizgram_rail_collapsed", next ? "1" : "0");
+        }}
       />
 
       <ChatList
@@ -1568,6 +2414,22 @@ export default function App() {
             }),
           }).catch(console.error);
         }}
+        onClearChatItem={(chat) => {
+          if (!activeAccountId) return;
+          invoke("send_tdlib_request", {
+            accountId: activeAccountId,
+            requestJson: JSON.stringify({
+              "@type": "deleteChatHistory",
+              chat_id: chat.id,
+              remove_from_chat_list: false,
+              revoke: true,
+            }),
+          }).catch(console.error);
+          setMessagesByChat((prev) => ({
+            ...prev,
+            [`${activeAccountId}:${chat.id}`]: [],
+          }));
+        }}
         onDeleteChatItem={(chat) => {
           if (!activeAccountId) return;
           const prevDel = deletedChatsRef.current[activeAccountId] || [];
@@ -1636,7 +2498,10 @@ export default function App() {
         }}
         onOpenBotPanel={() => setShowBotPanel(true)}
         onOpenQuickScript={() => setQuickScriptOpen(true)}
+        onOpenBulkSender={() => setBulkSenderOpen(true)}
+        bulkRunning={Boolean(activeAccountId && bulkRunsByAccount[activeAccountId]?.running)}
         onOpenScreenshotMenu={() => { setScreenshotCtx(null); setScreenshotModalOpen(true); }}
+        onOpenWebSiteMenu={() => setWebSiteModalOpen(true)}
       />
 
       <main className="main-stage">
@@ -1829,7 +2694,13 @@ export default function App() {
               };
               setMessagesByChat((prev) => ({ ...prev, [key]: [...(prev[key] || []), userMsg] }));
               try {
-                const reply = await invoke<string>("ai_assistant_chat", { userMessage: text, history });
+                const siteUrlCtx = prefsRef.current.webSiteUrl?.trim() || "https://www.google.com";
+                const siteInstrCtx = prefsRef.current.webSiteAiInstructions?.trim() || "";
+                const enrichedMessage =
+                  `[Подключённый сайт / поисковик: ${siteUrlCtx}` +
+                  (siteInstrCtx ? ` | Инструкция от пользователя по сайту: ${siteInstrCtx}` : "") +
+                  `]\n\n${text}`;
+                const reply = await invoke<string>("ai_assistant_chat", { userMessage: enrichedMessage, history });
                 const aiMsg: ChatMessage = {
                   id: Date.now() + 1,
                   sender: "ИИ-Ассистент",
@@ -1922,10 +2793,12 @@ export default function App() {
               const analyzerKey = `${activeAccountId}:${AI_ANALYZER_CHAT_ID}`;
               setActiveChatId(AI_ANALYZER_CHAT_ID);
               try {
-                const res = await invoke<AiAnalysisResult>("ai_analyze_incoming", {
+                const { analysis: res, draft } = await analyzeAndDraftReply({
                   userMessage: lastIncoming.text,
                   peerName: peerLabel,
-                  history,
+                  history: history.length ? history : buildRecentTurns(activeMessages, 6),
+                  webSiteUrl: prefsRef.current.webSiteUrl,
+                  webSiteInstructions: prefsRef.current.webSiteAiInstructions,
                 });
                 const scriptLine = res.matched_script_name
                   ? `${res.matched_script_name} (${Math.round(res.confidence * 100)}%)`
@@ -1938,9 +2811,7 @@ export default function App() {
                 ];
                 if (res.exact_reply) lines.push(`📌 Точный скрипт: ${res.exact_reply}`);
                 if (res.paraphrased_reply) lines.push(`✨ Перефраз ИИ: ${res.paraphrased_reply}`);
-                if (!res.exact_reply && !res.paraphrased_reply && res.final_reply) {
-                  lines.push(`💡 Ответ ИИ: ${res.final_reply}`);
-                }
+                if (draft.replyText) lines.push(`💡 Пример ответа ИИ: ${draft.replyText}`);
                 const aiMsg: ChatMessage = {
                   id: Date.now(),
                   sender: "ИИ-Аналитик",
@@ -1949,10 +2820,12 @@ export default function App() {
                   isOutgoing: false,
                   analysis: {
                     ...res,
+                    final_reply: res.final_reply || draft.replyText,
                     peerName: peerLabel,
                     peerChatId: activeChatId,
                     accountId: activeAccountId,
                     incomingText: lastIncoming.text,
+                    approvalStatus: "pending",
                   },
                 };
                 setMessagesByChat((prev) => {
@@ -2178,7 +3051,7 @@ export default function App() {
         accounts={accounts}
         activeAccountId={activeAccountId}
         meByAccount={meByAccount}
-        avatarUrls={avatarUrls}
+        avatarUrlsByAccount={avatarUrlsByAccount}
         proxyConfigs={proxyConfigsByAccount}
         ipGeoByAccount={ipGeoByAccount}
         theme={theme}
@@ -2211,8 +3084,118 @@ export default function App() {
         }}
         onOpenBotStudio={() => setShowBotPanel(true)}
         onOpenQuickScript={() => setQuickScriptOpen(true)}
+        onOpenBulkSender={() => setBulkSenderOpen(true)}
+        ghostMode={Boolean(prefs.ghostMode)}
+        onToggleGhostMode={() => {
+          const nextGhost = !prefs.ghostMode;
+          updatePrefs({ ...prefs, ghostMode: nextGhost });
+          for (const acc of accounts) {
+            if (acc.auth_state === "authorizationStateReady") {
+              invoke("send_tdlib_request", {
+                accountId: acc.account_id,
+                requestJson: JSON.stringify({
+                  "@type": "setOption",
+                  name: "online",
+                  value: { "@type": "optionValueBoolean", value: !nextGhost },
+                }),
+              }).catch(() => {});
+            }
+          }
+          setToast({
+            accountId: activeAccountId || "",
+            chatId: 0,
+            title: nextGhost ? "👻 Режим призрака ВКЛ" : "👁 Режим призрака ВЫКЛ",
+            text: nextGhost ? "Онлайн скрыт, сообщения не помечаются прочитанными." : "Обычный режим отображения онлайна и прочтения.",
+          });
+          setTimeout(() => setToast(null), 3500);
+        }}
         onOpenScreenshotMenu={() => { setScreenshotCtx(null); setScreenshotModalOpen(true); }}
+        onOpenWebSiteMenu={() => setWebSiteModalOpen(true)}
+        accountHealthByAccount={accountHealthByAccount}
+        checkingHealth={checkingHealth}
+        onCheckAccountsHealth={(accId) => void checkAllAccountsHealth(accId)}
+        onRestartAiDetection={() => {
+          repliedMsgIdsRef.current.clear();
+          setToast({
+            accountId: activeAccountId || "",
+            chatId: 0,
+            title: "🔄 ИИ-детектор перезапущен",
+            text: "Кэш обработанных сообщений очищен.",
+          });
+          setTimeout(() => setToast(null), 3000);
+        }}
         onClose={() => setDrawerOpen(false)}
+      />
+
+      {postLoginSecurityAccId && (
+        <div className="modal-backdrop" onClick={() => setPostLoginSecurityAccId(null)}>
+          <div className="modal-card" style={{ width: "440px", maxWidth: "94vw" }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ marginTop: 0 }}>🔐 Защита аккаунта ({postLoginSecurityAccId})</h3>
+            <p style={{ fontSize: "13px", lineHeight: 1.5, margin: "4px 0 14px" }}>
+              Вы успешно вошли в аккаунт. Хотите сразу <strong>поставить/сменить облачный пароль 2FA</strong> или <strong>отвязать все прошлые сессии</strong>?
+            </p>
+            <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+              <button
+                className="btn primary"
+                onClick={() => {
+                  const accId = postLoginSecurityAccId;
+                  setPostLoginSecurityAccId(null);
+                  setSettingsInitialTab("privacy");
+                  setSettingsAccountId(accId);
+                  refreshAccountDetails(accId);
+                }}
+              >
+                🔑 Поставить / сменить 2FA пароль
+              </button>
+              <button
+                className="btn secondary"
+                onClick={() => {
+                  const accId = postLoginSecurityAccId;
+                  setPostLoginSecurityAccId(null);
+                  invoke("send_tdlib_request", {
+                    accountId: accId,
+                    requestJson: JSON.stringify({ "@type": "terminateAllOtherSessions" }),
+                  })
+                    .then(() => {
+                      setToast({
+                        accountId: accId,
+                        chatId: 0,
+                        title: `🛡 Запрос отправлен (${accId})`,
+                        text: "Команда завершения других сессий отправлена в Telegram.",
+                      });
+                      setTimeout(() => setToast(null), 4000);
+                    })
+                    .catch(console.error);
+                }}
+              >
+                🚪 Отвязать все прошлые сессии
+              </button>
+              <button className="btn secondary" onClick={() => setPostLoginSecurityAccId(null)}>
+                Позже
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <BulkSenderModal
+        open={bulkSenderOpen}
+        accountId={activeAccountId}
+        allAccountIds={[...accounts]
+          .sort((a, b) => a.account_id.localeCompare(b.account_id, undefined, { numeric: true, sensitivity: "base" }))
+          .map((a) => a.account_id)}
+        runStates={bulkRunsByAccount}
+        onSelectAccount={(id) => setActiveAccountId(id)}
+        onStart={startBulkForAccount}
+        onStop={stopBulkForAccount}
+        onClearLogs={(id) =>
+          setBulkRunsByAccount((prev) => {
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          })
+        }
+        onClose={() => setBulkSenderOpen(false)}
       />
 
       <QuickScriptModal
@@ -2225,10 +3208,21 @@ export default function App() {
           let finalText = text;
           if (paraphrase) {
             try {
-              finalText = await invoke<string>("ai_assistant_chat", {
+              const aiPromise = invoke<string>("ai_assistant_chat", {
                 userMessage: `Перефразируй этот текст скрипта естественно и вежливо для первого сообщения человеку, сохранив 100% смысла, цифр и ссылок. Верни ТОЛЬКО готовый текст сообщения без пояснений:\n\n${text}`,
                 history: [],
+                includeScripts: false,
               });
+              const timeoutPromise = new Promise<string>((_, reject) =>
+                setTimeout(() => reject(new Error("AI timeout")), 8000)
+              );
+              const candidate = (await Promise.race([aiPromise, timeoutPromise])).trim();
+              const isErrorLike =
+                !candidate ||
+                candidate.startsWith("⚠️") ||
+                candidate.startsWith("Ошибка") ||
+                (text.trim().length > 40 && candidate.length < text.trim().length * 0.35);
+              finalText = isErrorLike ? text : candidate;
             } catch {
               finalText = text;
             }
@@ -2275,6 +3269,556 @@ export default function App() {
         }}
         onClose={() => setScreenshotModalOpen(false)}
       />
+
+      <WebSiteAiModal
+        open={webSiteModalOpen}
+        siteUrl={prefs.webSiteUrl ?? "https://www.google.com"}
+        siteInstructions={prefs.webSiteAiInstructions ?? ""}
+        onChangeSiteUrl={(url) => updatePrefs({ ...prefs, webSiteUrl: url })}
+        onChangeSiteInstructions={(text) => updatePrefs({ ...prefs, webSiteAiInstructions: text })}
+        onOpenPanelProfiles={() => {
+          setWebSiteModalOpen(false);
+          setPanelProfilesModalOpen(true);
+        }}
+        onClose={() => setWebSiteModalOpen(false)}
+      />
+
+      <PanelProfilesModal
+        open={panelProfilesModalOpen}
+        siteUrl={prefs.webSiteUrl ?? "https://www.google.com"}
+        siteInstructions={prefs.webSiteAiInstructions ?? ""}
+        onApplyPanel={({ panelId, panelName, url, instructions, login, password }) => {
+          saveActivePanelId(panelId);
+          localStorage.setItem(
+          PANEL_CREDS_STORAGE_KEY,
+          JSON.stringify({
+          panelId,
+          url,
+          login: (login || "").trim(),
+          password: (password || "").trim(),
+          })
+        );
+
+          updatePrefs({
+            ...prefs,
+            webSiteUrl: url || prefs.webSiteUrl,
+            webSiteAiInstructions: instructions,
+          });
+          setToast({
+            accountId: activeAccountId || "",
+            chatId: 0,
+            title: `🎛 Панель: ${panelName}`,
+            text: url || "Инструкция для ИИ обновлена",
+          });
+          setTimeout(() => setToast(null), 3500);
+        }}
+        onClose={() => setPanelProfilesModalOpen(false)}
+      />
+
+            {(leadTasks.length > 0 || Boolean(linkVisitAlert) || watchedLinks.some((w) => !(w.hasVisited && w.hasClicked))) && (
+        <div
+          style={{
+            position: "fixed",
+            right: "18px",
+            bottom: "18px",
+            width: "410px",
+            maxWidth: "93vw",
+            maxHeight: "82vh",
+            overflowY: "auto",
+            zIndex: 1200,
+            display: "flex",
+            flexDirection: "column",
+            gap: "10px",
+            paddingRight: "2px",
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              background: "var(--panel, #17212b)",
+              border: "1px solid var(--border, #2b3a4a)",
+              borderRadius: "10px",
+              padding: "7px 12px",
+              fontSize: "12px",
+              boxShadow: "0 8px 20px rgba(0,0,0,0.3)",
+              flexShrink: 0,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+              <span style={{ fontWeight: 700 }}>⚡ Очередь этапов и ссылок</span>
+              <span
+                style={{
+                  background: "rgba(59,130,246,0.18)",
+                  color: "#60a5fa",
+                  borderRadius: "999px",
+                  padding: "1px 8px",
+                  fontSize: "11px",
+                  fontWeight: 700,
+                }}
+              >
+                {leadTasks.length + (linkVisitAlert ? 1 : 0) + watchedLinks.filter((w) => !(w.hasVisited && w.hasClicked)).length}
+              </span>
+            </div>
+            <div style={{ display: "flex", gap: "6px" }}>
+              <button
+                className="btn small secondary"
+                onClick={() => setStackCollapsed((c) => !c)}
+              >
+                {stackCollapsed ? "Развернуть" : "Свернуть"}
+              </button>
+              {leadTasks.length > 0 && (
+                <button
+                  className="btn small secondary"
+                  onClick={() => {
+                    setLeadTasks([]);
+                    setActiveLeadTask(null);
+                  }}
+                >
+                  Очистить этапы
+                </button>
+              )}
+            </div>
+          </div>
+
+          {!stackCollapsed && linkVisitAlert && (
+            <div
+              style={{
+                background: "var(--panel, #17212b)",
+                border: "1px solid #22c55e",
+                borderLeft: "5px solid #22c55e",
+                borderRadius: "12px",
+                padding: "12px 14px",
+                boxShadow: "0 12px 28px rgba(0,0,0,0.42)",
+                display: "flex",
+                flexDirection: "column",
+                gap: "8px",
+                flexShrink: 0,
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+                <span
+                  style={{
+                    fontSize: "11px",
+                    fontWeight: 700,
+                    textTransform: "uppercase",
+                    letterSpacing: "0.04em",
+                    color: "#4ade80",
+                    background: "rgba(34,197,94,0.14)",
+                    padding: "2px 8px",
+                    borderRadius: "999px",
+                  }}
+                >
+                  {linkVisitAlert.hasClicked ? "Клик по кнопке зафиксирован" : "Переход по ссылке зафиксирован"}
+                </span>
+                <button className="icon-btn" onClick={() => setLinkVisitAlert(null)}>✕</button>
+              </div>
+              <div style={{ fontSize: "12px", color: "var(--text)", lineHeight: 1.45 }}>
+                Клиент: <b>{linkVisitAlert.peerName}</b> · Тел.: <b>{linkVisitAlert.phone || "—"}</b><br />
+                Ссылка: <span style={{ color: "#60a5fa", wordBreak: "break-all" }}>{linkVisitAlert.link}</span><br />
+                {linkVisitAlert.visitedAt && <>Переход: <b>{linkVisitAlert.visitedAt}</b><br /></>}
+                {linkVisitAlert.artifact && (
+                  <div
+                    style={{
+                      marginTop: "6px",
+                      padding: "7px 9px",
+                      borderRadius: "8px",
+                      background: "rgba(34,197,94,0.09)",
+                      border: "1px solid rgba(34,197,94,0.28)",
+                      fontSize: "11px",
+                      color: "#bbf7d0",
+                      wordBreak: "break-all",
+                    }}
+                  >
+                    📁 Папка: <b>{linkVisitAlert.artifact.folderPath}</b><br />
+                    📸 Скриншот сохранён автоматически<br />
+                    📄 Файл данных (.txt): <b>{linkVisitAlert.artifact.txtPath}</b>
+                  </div>
+                )}
+              </div>
+              <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                <button
+                  className="btn small primary"
+                  style={{ flex: 1 }}
+                  onClick={() => {
+                    const alertTask = linkVisitAlert;
+                    setActiveAccountId(alertTask.accountId);
+                    openAndLoadChat(alertTask.accountId, alertTask.chatId);
+                    setLinkVisitAlert(null);
+                  }}
+                >
+                  Открыть чат
+                </button>
+                <button
+                  className="btn small secondary"
+                  onClick={() => {
+                    const id = linkVisitAlert.id;
+                    setLinkVisitAlert(null);
+                    setWatchedLinks((prev) => prev.filter((w) => w.id !== id));
+                  }}
+                >
+                  Завершить
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!stackCollapsed &&
+            leadTasks.map((taskItem, idx) => {
+              const isStageOne =
+                taskItem.stage === "awaiting_phone" || taskItem.stage === "generating_link";
+              const accentColor = isStageOne ? "#f59e0b" : "#a855f7";
+              const badgeLabel =
+                taskItem.stage === "awaiting_phone"
+                  ? `Этап 1 · #${idx + 1} · Нужен телефон`
+                  : taskItem.stage === "generating_link"
+                  ? `Этап 1 · #${idx + 1} · Создание ссылки`
+                  : taskItem.stage === "sending"
+                  ? `Этап 2 · #${idx + 1} · Отправка`
+                  : `Этап 2 · #${idx + 1} · Согласование`;
+
+              return (
+                <div
+                  key={taskItem.id}
+                  style={{
+                    background: "var(--panel, #17212b)",
+                    border: "1px solid var(--border, #2b3a4a)",
+                    borderLeft: `5px solid ${accentColor}`,
+                    borderRadius: "12px",
+                    padding: "12px 14px",
+                    boxShadow: "0 10px 26px rgba(0,0,0,0.38)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "8px",
+                    flexShrink: 0,
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+                    <span
+                      style={{
+                        fontSize: "11px",
+                        fontWeight: 700,
+                        color: accentColor,
+                        background: isStageOne ? "rgba(245,158,11,0.14)" : "rgba(168,85,247,0.15)",
+                        padding: "2px 8px",
+                        borderRadius: "999px",
+                      }}
+                    >
+                      {badgeLabel}
+                    </span>
+                    <button className="icon-btn" onClick={() => dismissLeadTaskById(taskItem.id)}>✕</button>
+                  </div>
+
+                  <div style={{ fontSize: "12px", color: "var(--muted)", lineHeight: 1.4 }}>
+                    Собеседник: <b style={{ color: "var(--text)" }}>{taskItem.peerName}</b> (ID: {taskItem.chatId})<br />
+                    Скрипт: <b style={{ color: "var(--text)" }}>{taskItem.scriptName}</b>
+                  </div>
+
+                  {taskItem.errorMsg && (
+                    <div className="status-banner error" style={{ margin: 0, fontSize: "11px" }}>
+                      {taskItem.errorMsg}
+                    </div>
+                  )}
+
+                  {isStageOne ? (
+                    manualLinkModeByTask[taskItem.id] ? (
+                      <>
+                        <label style={{ fontSize: "12px" }}>
+                          Своя ссылка (автоматизация панели будет пропущена)
+                          <input
+                            type="url"
+                            placeholder="https://..."
+                            value={manualLinkInputByTask[taskItem.id] || ""}
+                            onChange={(e) =>
+                              setManualLinkInputByTask((prev) => ({
+                                ...prev,
+                                [taskItem.id]: e.target.value,
+                              }))
+                            }
+                          />
+                        </label>
+                        <div style={{ display: "flex", gap: "8px" }}>
+                          <button
+                            className="btn primary"
+                            style={{ flex: 1 }}
+                            disabled={!(manualLinkInputByTask[taskItem.id] || "").trim().match(/^https?:\/\/\S+$/i)}
+                            onClick={() => {
+                              const customUrl = (manualLinkInputByTask[taskItem.id] || "").trim();
+                              if (!/^https?:\/\/\S+$/i.test(customUrl)) return;
+                              const composed = TwoStepLeadWorkflow.composeScriptWithLink(
+                                taskItem.baseScriptText,
+                                customUrl
+                              );
+                              patchLeadTaskById(taskItem.id, (prev) => ({
+                                ...prev,
+                                stage: "awaiting_final_approval",
+                                generatedLink: customUrl,
+                                finalComposedText: composed,
+                                isManualLink: true,
+                                errorMsg: undefined,
+                              }));
+                              setManualLinkModeByTask((prev) => ({ ...prev, [taskItem.id]: false }));
+                              setManualLinkInputByTask((prev) => ({ ...prev, [taskItem.id]: "" }));
+                            }}
+                          >
+                            Применить ссылку
+                          </button>
+                          <button
+                            className="btn secondary"
+                            onClick={() =>
+                              setManualLinkModeByTask((prev) => ({ ...prev, [taskItem.id]: false }))
+                            }
+                          >
+                            Назад
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <label style={{ fontSize: "12px" }}>
+                          Номер телефона клиента
+                          <input
+                            placeholder="+79991234567"
+                            value={taskItem.phoneInput}
+                            disabled={taskItem.stage === "generating_link"}
+                            onChange={(e) =>
+                              patchLeadTaskById(taskItem.id, (prev) => ({
+                                ...prev,
+                                phoneInput: e.target.value,
+                                errorMsg: undefined,
+                              }))
+                            }
+                          />
+                        </label>
+                        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                          <button
+                            className="btn primary"
+                            style={{ flex: 1 }}
+                            disabled={taskItem.stage === "generating_link"}
+                            onClick={async () => {
+                              const currentPhone = taskItem.phoneInput;
+                              patchLeadTaskById(taskItem.id, (prev) => ({
+                                ...prev,
+                                stage: "generating_link",
+                                errorMsg: undefined,
+                              }));
+                              try {
+                                const { panelUrl, loginVal, passwordVal } = getPanelCredentials(prefs);
+
+                                const link = await TwoStepLeadWorkflow.generateLinkOnPanel({
+                                  panelUrl,
+                                  loginVal,
+                                  passwordVal,
+                                  phoneNumber: currentPhone,
+                                  fullName: taskItem.peerName,
+                                  panelInstructions: prefs.webSiteAiInstructions || "",
+                                } as any);
+                                const composed = TwoStepLeadWorkflow.composeScriptWithLink(
+                                  taskItem.baseScriptText,
+                                  link
+                                );
+                                patchLeadTaskById(taskItem.id, (prev) => ({
+                                  ...prev,
+                                  stage: "awaiting_final_approval",
+                                  generatedLink: link,
+                                  finalComposedText: composed,
+                                  isManualLink: false,
+                                }));
+                              } catch (e: any) {
+                                patchLeadTaskById(taskItem.id, (prev) => ({
+                                  ...prev,
+                                  stage: "awaiting_phone",
+                                  errorMsg: String(e),
+                                }));
+                              }
+                            }}
+                          >
+                            {taskItem.stage === "generating_link"
+                              ? "Генерация ссылки..."
+                              : "Подтвердить и создать ссылку"}
+                          </button>
+                          <button
+                            className="btn secondary"
+                            disabled={taskItem.stage === "generating_link"}
+                            onClick={() =>
+                              setManualLinkModeByTask((prev) => ({ ...prev, [taskItem.id]: true }))
+                            }
+                          >
+                            Вставить свою ссылку
+                          </button>
+                          <button className="btn secondary" onClick={() => dismissLeadTaskById(taskItem.id)}>
+                            Отмена
+                          </button>
+                        </div>
+                      </>
+                    )
+                  ) : (
+                    <>
+                      <div style={{ fontSize: "12px", color: "#4ade80", wordBreak: "break-all" }}>
+                        Ссылка: {taskItem.generatedLink}
+                      </div>
+                      <label style={{ fontSize: "12px" }}>
+                        Текст ответа (можно отредактировать)
+                        <textarea
+                          rows={3}
+                          value={taskItem.finalComposedText || ""}
+                          disabled={taskItem.stage === "sending"}
+                          onChange={(e) =>
+                            patchLeadTaskById(taskItem.id, (prev) => ({
+                              ...prev,
+                              finalComposedText: e.target.value,
+                            }))
+                          }
+                        />
+                      </label>
+                      <div style={{ display: "flex", gap: "8px" }}>
+                        <button
+                          className="btn primary"
+                          style={{ flex: 1 }}
+                          disabled={taskItem.stage === "sending"}
+                          onClick={async () => {
+                            const textToSend = (taskItem.finalComposedText || "").trim();
+                            if (!textToSend) return;
+                            patchLeadTaskById(taskItem.id, (prev) => ({
+                              ...prev,
+                              stage: "sending",
+                            }));
+                            try {
+                              await invoke("send_tdlib_request", {
+                                accountId: taskItem.accountId,
+                                requestJson: JSON.stringify({
+                                  "@type": "sendMessage",
+                                  chat_id: taskItem.chatId,
+                                  input_message_content: {
+                                    "@type": "inputMessageText",
+                                    text: { "@type": "formattedText", text: textToSend },
+                                  },
+                                }),
+                              });
+                              const { panelUrl, loginVal, passwordVal } = getPanelCredentials(prefs);
+
+                              if (taskItem.generatedLink) {
+                                setWatchedLinks((prev) => [
+                                  {
+                                    id: taskItem.id,
+                                    accountId: taskItem.accountId,
+                                    chatId: taskItem.chatId,
+                                    peerName: taskItem.peerName,
+                                    phone: taskItem.phoneInput,
+                                    link: taskItem.generatedLink!,
+                                    panelUrl,
+                                    loginVal,
+                                    passwordVal,
+                                    scriptId: taskItem.scriptId,
+                                    scriptName: taskItem.scriptName,
+                                    sentText: textToSend,
+                                    startedAt: Date.now(),
+                                    hasVisited: false,
+                                    hasClicked: false,
+                                    isManual: Boolean(taskItem.isManualLink),
+                                  },
+                                  ...prev.filter((w) => w.id !== taskItem.id),
+                                ].slice(0, 10));
+                              }
+                              dismissLeadTaskById(taskItem.id);
+                              setToast({
+                                accountId: taskItem.accountId,
+                                chatId: taskItem.chatId,
+                                title: "Согласованная отправка",
+                                text: `Сообщение со ссылкой отправлено (${taskItem.peerName}). Мониторинг перехода запущен.`,
+                              });
+                              setTimeout(() => setToast(null), 3500);
+                            } catch (e: any) {
+                              patchLeadTaskById(taskItem.id, (prev) => ({
+                                ...prev,
+                                stage: "awaiting_final_approval",
+                                errorMsg: String(e),
+                              }));
+                            }
+                          }}
+                        >
+                          {taskItem.stage === "sending"
+                            ? "Отправка..."
+                            : "Даю согласие, отправить"}
+                        </button>
+                        <button className="btn secondary" onClick={() => dismissLeadTaskById(taskItem.id)}>
+                          Отмена
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })}
+
+          {!stackCollapsed &&
+            watchedLinks
+              .filter((w) => !(w.hasVisited && w.hasClicked))
+              .map((current) => (
+                <div
+                  key={current.id}
+                  style={{
+                    background: "var(--panel, #17212b)",
+                    border: "1px solid var(--border, #2b3a4a)",
+                    borderLeft: "5px solid #38bdf8",
+                    borderRadius: "10px",
+                    padding: "10px 12px",
+                    boxShadow: "0 8px 20px rgba(0,0,0,0.32)",
+                    fontSize: "12px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "6px",
+                    flexShrink: 0,
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+                    <span style={{ color: "#38bdf8", fontWeight: 700 }}>
+                      👁 Мониторинг · <b>{current.peerName}</b>
+                    </span>
+                    <button
+                      className="icon-btn"
+                      onClick={() => setWatchedLinks((prev) => prev.filter((w) => w.id !== current.id))}
+                      title="Остановить мониторинг"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                  <div style={{ fontSize: "11px", color: "var(--muted)" }}>
+                    {current.hasVisited ? "Переход зафиксирован, ждём кнопку" : "Ожидаем переход по ссылке"} · Тел.: {current.phone || "—"}
+                  </div>
+                  <div style={{ display: "flex", gap: "6px" }}>
+                    <button
+                      className="btn small secondary"
+                      style={{ flex: 1 }}
+                      onClick={() => void checkWatchedLinksOnce([current])}
+                    >
+                      🔄 Проверить сейчас
+                    </button>
+                    <button
+                      className="btn small"
+                      onClick={() => {
+                        setActiveAccountId(current.accountId);
+                        openAndLoadChat(current.accountId, current.chatId);
+                        setScreenshotCtx({
+                          accountId: current.accountId,
+                          chatId: current.chatId,
+                          peerName: current.peerName,
+                          scriptId: current.scriptId || undefined,
+                          scriptName: current.scriptName || "Мониторинг ссылки",
+                          replyText: current.sentText,
+                          triggeredAt: new Date().toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" }),
+                        });
+                        setScreenshotModalOpen(true);
+                      }}
+                    >
+                      📸 Скриншот
+                    </button>
+                  </div>
+                </div>
+              ))}
+        </div>
+      )}
 
       {contactsOpen && activeAccountId && (
         <ContactsModal

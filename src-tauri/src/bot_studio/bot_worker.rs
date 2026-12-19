@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tauri::Emitter;
 use tokio::sync::RwLock;
 
-use super::ai_router::{analyze_incoming_with_ai, default_security_reply};
+use super::ai_router::{analyze_incoming_with_ai, default_security_reply, LlmCredentials};
 use super::scripts::ScriptStore;
 
 fn default_reply_mode() -> String {
@@ -18,11 +18,25 @@ fn default_true() -> bool {
     true
 }
 
+fn default_llm_provider() -> String {
+    "gemini".to_string()
+}
+
+fn default_claude_model() -> String {
+    "claude-sonnet-4-20250514".to_string()
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct BotConfig {
     pub bot_token: String,
     pub bot_username: String,
     pub llm_api_key: String,
+    #[serde(default = "default_llm_provider")]
+    pub llm_provider: String,
+    #[serde(default)]
+    pub claude_api_key: String,
+    #[serde(default = "default_claude_model")]
+    pub claude_model: String,
     pub fallback_text: String,
     #[serde(default)]
     pub proxy_url: String,
@@ -83,21 +97,34 @@ pub struct BotWorker {
     config: Arc<RwLock<BotConfig>>,
 }
 
+const BOT_CONFIG_PATH: &str = "../data/bot_studio/bot_config.json";
+
 impl BotWorker {
     pub fn new() -> Self {
+        let default_cfg = BotConfig {
+            fallback_text: "Спасибо за обращение! Уточните, пожалуйста, ваш вопрос.".to_string(),
+            reply_mode: default_reply_mode(),
+            anti_jailbreak_enabled: true,
+            security_reply_text: default_security_reply(),
+            ..Default::default()
+        };
+        let loaded_cfg = std::fs::read_to_string(BOT_CONFIG_PATH)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<BotConfig>(&raw).ok())
+            .unwrap_or(default_cfg);
         Self {
             running: Arc::new(AtomicBool::new(false)),
-            config: Arc::new(RwLock::new(BotConfig {
-                fallback_text: "Спасибо за обращение! Уточните, пожалуйста, ваш вопрос.".to_string(),
-                reply_mode: default_reply_mode(),
-                anti_jailbreak_enabled: true,
-                security_reply_text: default_security_reply(),
-                ..Default::default()
-            })),
+            config: Arc::new(RwLock::new(loaded_cfg)),
         }
     }
 
     pub async fn update_config(&self, cfg: BotConfig) {
+        if let Some(parent) = std::path::Path::new(BOT_CONFIG_PATH).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json_str) = serde_json::to_string_pretty(&cfg) {
+            let _ = std::fs::write(BOT_CONFIG_PATH, json_str);
+        }
         let mut guard = self.config.write().await;
         *guard = cfg;
     }
@@ -195,9 +222,15 @@ impl BotWorker {
                         )
                     } else {
                         let current_scripts = scripts.list().await;
+                        let creds = LlmCredentials {
+                            provider: &cfg.llm_provider,
+                            gemini_key: &cfg.llm_api_key,
+                            claude_key: &cfg.claude_api_key,
+                            claude_model: &cfg.claude_model,
+                        };
                         match analyze_incoming_with_ai(
                             &http,
-                            &cfg.llm_api_key,
+                            &creds,
                             text,
                             &user_label,
                             &[],

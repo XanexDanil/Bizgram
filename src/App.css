@@ -13,7 +13,14 @@
 * { box-sizing: border-box; }
 body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
 
-.app-shell { display: grid; grid-template-columns: 230px 295px 1fr; height: 100vh; overflow: hidden; }
+.app-shell { display: grid; grid-template-columns: 230px 320px 1fr; height: 100vh; overflow: hidden; }
+.app-shell.rail-collapsed { grid-template-columns: 56px 320px 1fr; }
+.quick-actions-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.quick-action-btn { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; padding: 6px 4px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel-alt); color: var(--text); font-size: 11px; cursor: pointer; line-height: 1.15; }
+.quick-action-btn:hover { border-color: var(--accent); }
+.quick-action-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+.quick-action-btn .qa-ico { font-size: 15px; }
+
 
 .account-rail, .chat-list-panel { background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
 .rail-title { padding: 14px; font-weight: 600; border-bottom: 1px solid var(--border); }
@@ -62,7 +69,9 @@ body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background:
 .msg-doc { font-size: 13px; background: rgba(0,0,0,0.2); padding: 8px; border-radius: 6px; display: flex; justify-content: space-between; gap: 10px; }
 .msg-doc a { color: #60a5fa; }
 
-.composer { display: flex; gap: 8px; padding: 12px; border-top: 1px solid var(--border); background: var(--panel); }
+.composer { display: flex; align-items: flex-end; gap: 8px; padding: 12px; border-top: 1px solid var(--border); background: var(--panel); }
+.composer .btn { flex-shrink: 0; height: 38px; display: inline-flex; align-items: center; justify-content: center; }
+.composer-input { flex: 1; min-height: 38px; max-height: 180px; resize: none; overflow-y: hidden; line-height: 1.4; font-family: inherit; font-size: 14px; box-sizing: border-box; }
 
 .bot-studio { padding: 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
 .studio-header { display: flex; justify-content: space-between; align-items: center; }

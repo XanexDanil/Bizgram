@@ -23,12 +23,16 @@ interface Props {
   onSearchExact: (username: string) => void;
   onOpenBotPanel: () => void;
   onOpenQuickScript?: () => void;
+  onOpenBulkSender?: () => void;
+  bulkRunning?: boolean;
   onOpenScreenshotMenu?: () => void;
+  onOpenWebSiteMenu?: () => void;
   onPreviewChat?: (chat: ChatSummary) => void;
   onTogglePinChat?: (chat: ChatSummary) => void;
   onMarkChatRead?: (chat: ChatSummary) => void;
   onToggleMuteChat?: (chat: ChatSummary) => void;
   onToggleArchiveChat?: (chat: ChatSummary) => void;
+  onClearChatItem?: (chat: ChatSummary) => void;
   onDeleteChatItem?: (chat: ChatSummary) => void;
 }
 
@@ -49,12 +53,16 @@ export function ChatList({
   onSearchExact,
   onOpenBotPanel,
   onOpenQuickScript,
+  onOpenBulkSender,
+  bulkRunning,
   onOpenScreenshotMenu,
+  onOpenWebSiteMenu,
   onPreviewChat,
   onTogglePinChat,
   onMarkChatRead,
   onToggleMuteChat,
   onToggleArchiveChat,
+  onClearChatItem,
   onDeleteChatItem,
 }: Props) {
   const [searchQuery, setSearchQuery] = useState("");
@@ -104,30 +112,66 @@ export function ChatList({
         </button>
       </div>
 
-      <div className="search-bar-wrap">
-        <button className="icon-btn" title="Меню" onClick={onOpenDrawer} style={{ fontSize: "18px", padding: "4px 8px" }}>
+      <div className="search-bar-wrap" style={{ alignItems: "center" }}>
+        <button className="icon-btn" title="Меню" onClick={onOpenDrawer} style={{ fontSize: "18px", padding: "4px 8px", flexShrink: 0 }}>
           ☰
         </button>
         <input
+          style={{ flex: 1, minWidth: 0 }}
           placeholder={tr(lang, "searchPlaceholder")}
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && handleExact()}
         />
-        <button className="btn small" onClick={handleExact}>
+        <button className="btn small" style={{ flexShrink: 0 }} onClick={handleExact}>
           {tr(lang, "find")}
         </button>
-        {onOpenQuickScript && (
-          <button className="btn small secondary" title="Быстрая отправка скрипта по @username" onClick={onOpenQuickScript}>
-            🚀
-          </button>
-        )}
-        {onOpenScreenshotMenu && (
-          <button className="btn small secondary" title="Скриншот чата и обсуждение с ИИ" onClick={onOpenScreenshotMenu}>
-            📸
-          </button>
-        )}
       </div>
+
+      {(onOpenQuickScript || onOpenBulkSender || onOpenScreenshotMenu || onOpenWebSiteMenu) && (
+        <div className="quick-actions-row">
+          {onOpenQuickScript && (
+            <button
+              className="quick-action-btn"
+              title="Быстрая отправка скрипта по @username"
+              onClick={onOpenQuickScript}
+            >
+              <span className="qa-ico">🚀</span>
+              <span>Скрипт</span>
+            </button>
+          )}
+          {onOpenBulkSender && (
+            <button
+              className={`quick-action-btn ${bulkRunning ? "active" : ""}`}
+              title="Рассылка по базе @username"
+              onClick={onOpenBulkSender}
+            >
+              <span className="qa-ico">📨</span>
+              <span>База{bulkRunning ? " ●" : ""}</span>
+            </button>
+          )}
+          {onOpenScreenshotMenu && (
+            <button
+              className="quick-action-btn"
+              title="Скриншот чата и обсуждение с ИИ"
+              onClick={onOpenScreenshotMenu}
+            >
+              <span className="qa-ico">📸</span>
+              <span>Скрин</span>
+            </button>
+          )}
+          {onOpenWebSiteMenu && (
+            <button
+              className="quick-action-btn"
+              title="Сайт / обучение ИИ"
+              onClick={onOpenWebSiteMenu}
+            >
+              <span className="qa-ico">🌐</span>
+              <span>Сайт</span>
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="folder-tabs">
         <button
@@ -325,6 +369,15 @@ export function ChatList({
             }}
           >
             {ctxMenu.chat.isArchived ? tr(lang, "ctxUnarchive") : tr(lang, "ctxArchive")}
+          </button>
+          <button
+            className="ctx-item"
+            onClick={() => {
+              onClearChatItem?.(ctxMenu.chat);
+              setCtxMenu(null);
+            }}
+          >
+            🧹 Очистить историю
           </button>
           <button
             className="ctx-item danger"

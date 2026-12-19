@@ -80,6 +80,17 @@ export function ChatWindow({
   const [code, setCode] = useState("");
   const [password, setPassword] = useState("");
   const [draft, setDraft] = useState("");
+  const draftRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    const el = draftRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const maxH = 180;
+    const nextH = Math.min(el.scrollHeight, maxH);
+    el.style.height = `${Math.max(nextH, 38)}px`;
+    el.style.overflowY = el.scrollHeight > maxH ? "auto" : "hidden";
+  }, [draft, chatId]);
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
@@ -90,22 +101,150 @@ export function ChatWindow({
   const messagesScrollRef = useRef<HTMLDivElement>(null);
   const prevChatIdRef = useRef<number | null>(null);
   const prevLastMsgIdRef = useRef<number | null>(null);
+  const initialScrollPendingRef = useRef<boolean>(false);
 
   const lastMsgId = messages.length > 0 ? messages[messages.length - 1].id : null;
 
   useEffect(() => {
     const el = messagesScrollRef.current;
-    if (!el) return;
-    const chatChanged = prevChatIdRef.current !== chatId;
-    const newMsgArrived = lastMsgId !== null && lastMsgId !== prevLastMsgIdRef.current;
-    if (chatChanged || newMsgArrived) {
-      requestAnimationFrame(() => {
-        el.scrollTop = el.scrollHeight;
-      });
+    if (prevChatIdRef.current !== chatId) {
+      prevChatIdRef.current = chatId;
+      prevLastMsgIdRef.current = null;
+      initialScrollPendingRef.current = true;
     }
-    prevChatIdRef.current = chatId;
-    prevLastMsgIdRef.current = lastMsgId;
+    if (!el) return;
+    const newMsgArrived = lastMsgId !== null && lastMsgId !== prevLastMsgIdRef.current;
+    if (initialScrollPendingRef.current || newMsgArrived) {
+      const scrollBottom = () => {
+        if (messagesScrollRef.current) {
+          messagesScrollRef.current.scrollTop = messagesScrollRef.current.scrollHeight;
+        }
+      };
+      requestAnimationFrame(scrollBottom);
+      const t1 = setTimeout(scrollBottom, 80);
+      const t2 = setTimeout(scrollBottom, 260);
+      if (messages.length > 0) {
+        prevLastMsgIdRef.current = lastMsgId;
+        if (messages.length >= 2) {
+          initialScrollPendingRef.current = false;
+        }
+      }
+      return () => {
+        clearTimeout(t1);
+        clearTimeout(t2);
+      };
+    }
   }, [chatId, lastMsgId, messages.length]);
+
+  if (
+    account &&
+    (account.auth_state === "authorizationStateWaitPhoneNumber" ||
+      account.auth_state === "authorizationStateWaitCode" ||
+      account.auth_state === "authorizationStateWaitPassword")
+  ) {
+    const sendAuthTd = async (req: Record<string, any>) => {
+      await invoke("send_tdlib_request", {
+        accountId: account.account_id,
+        requestJson: JSON.stringify(req),
+      });
+    };
+
+    if (account.auth_state === "authorizationStateWaitPhoneNumber") {
+      return (
+        <div className="auth-box">
+          <h3>Вход в {account.account_id}</h3>
+          <input
+            placeholder="+7... или +380..."
+            value={phone}
+            onChange={(e) => setPhone(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && phone.trim()) {
+                sendAuthTd({
+                  "@type": "setAuthenticationPhoneNumber",
+                  phone_number: phone.trim(),
+                });
+              }
+            }}
+          />
+          <button
+            className="btn primary"
+            onClick={() =>
+              sendAuthTd({
+                "@type": "setAuthenticationPhoneNumber",
+                phone_number: phone.trim(),
+              })
+            }
+          >
+            Отправить номер
+          </button>
+        </div>
+      );
+    }
+
+    if (account.auth_state === "authorizationStateWaitCode") {
+      return (
+        <div className="auth-box">
+          <h3>Код подтверждения ({account.account_id})</h3>
+          <input
+            placeholder="12345"
+            value={code}
+            onChange={(e) => setCode(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && code.trim()) {
+                sendAuthTd({
+                  "@type": "checkAuthenticationCode",
+                  code: code.trim(),
+                });
+              }
+            }}
+          />
+          <button
+            className="btn primary"
+            onClick={() =>
+              sendAuthTd({
+                "@type": "checkAuthenticationCode",
+                code: code.trim(),
+              })
+            }
+          >
+            Подтвердить код
+          </button>
+        </div>
+      );
+    }
+
+    if (account.auth_state === "authorizationStateWaitPassword") {
+      return (
+        <div className="auth-box">
+          <h3>Облачный пароль 2FA ({account.account_id})</h3>
+          <input
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && password) {
+                sendAuthTd({
+                  "@type": "checkAuthenticationPassword",
+                  password,
+                });
+              }
+            }}
+          />
+          <button
+            className="btn primary"
+            onClick={() =>
+              sendAuthTd({
+                "@type": "checkAuthenticationPassword",
+                password,
+              })
+            }
+          >
+            Войти
+          </button>
+        </div>
+      );
+    }
+  }
 
   if (chatId === GUIDE_CHAT_ID) {
     return (
@@ -124,7 +263,7 @@ export function ChatWindow({
 
 2. Настройки аккаунта (⚙ рядом с профилем): редактирование имени и @username, просмотр и завершение активных сессий, смена прокси на лету.
 
-3. ИИ-Ассистент и Bot Studio: в Bot Studio задайте ключ Gemini, токен бота, прокси для ИИ и ручные скрипты. В закреплённом чате «ИИ-Ассистент» можно протестировать ответы ИИ по вашим скриптам.`}
+3. ИИ-Ассистент и Bizgram ИИ: в разделе Bizgram / ИИ задайте ключ Gemini, токен бота, прокси для ИИ и ручные скрипты. В закреплённом чате «ИИ-Ассистент» можно протестировать ответы ИИ по вашим скриптам.`}
             </div>
           </div>
         </div>
@@ -166,11 +305,19 @@ export function ChatWindow({
           ))}
         </div>
         <div className="composer">
-          <input
+          <textarea
+            ref={draftRef}
+            rows={1}
+            className="composer-input"
             placeholder="Спросите ИИ или попросите сформулировать/проверить ответ..."
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && sendAi()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                sendAi();
+              }
+            }}
           />
           <button className="btn primary" onClick={sendAi}>
             Спросить ИИ
@@ -328,11 +475,19 @@ export function ChatWindow({
           ))}
         </div>
         <div className="composer">
-          <input
+          <textarea
+            ref={draftRef}
+            rows={1}
+            className="composer-input"
             placeholder="Вставьте ответ человека для разбора и подбора/перефраза скрипта..."
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && sendAnalyze()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                sendAnalyze();
+              }
+            }}
           />
           <button className="btn primary" onClick={sendAnalyze}>
             Разобрать
@@ -345,7 +500,7 @@ export function ChatWindow({
   if (!account) {
     return (
       <div className="empty-stage">
-        Добавьте аккаунт в левой панели или откройте Bot Studio.
+        Добавьте аккаунт в левой панели или откройте Bizgram / ИИ.
       </div>
     );
   }
@@ -356,78 +511,6 @@ export function ChatWindow({
       requestJson: JSON.stringify(req),
     });
   };
-
-  if (account.auth_state === "authorizationStateWaitPhoneNumber") {
-    return (
-      <div className="auth-box">
-        <h3>Вход в {account.account_id}</h3>
-        <input
-          placeholder="+7... или +380..."
-          value={phone}
-          onChange={(e) => setPhone(e.target.value)}
-        />
-        <button
-          className="btn primary"
-          onClick={() =>
-            sendTd({
-              "@type": "setAuthenticationPhoneNumber",
-              phone_number: phone.trim(),
-            })
-          }
-        >
-          Отправить номер
-        </button>
-      </div>
-    );
-  }
-
-  if (account.auth_state === "authorizationStateWaitCode") {
-    return (
-      <div className="auth-box">
-        <h3>Код подтверждения ({account.account_id})</h3>
-        <input
-          placeholder="12345"
-          value={code}
-          onChange={(e) => setCode(e.target.value)}
-        />
-        <button
-          className="btn primary"
-          onClick={() =>
-            sendTd({
-              "@type": "checkAuthenticationCode",
-              code: code.trim(),
-            })
-          }
-        >
-          Подтвердить код
-        </button>
-      </div>
-    );
-  }
-
-  if (account.auth_state === "authorizationStateWaitPassword") {
-    return (
-      <div className="auth-box">
-        <h3>Облачный пароль 2FA ({account.account_id})</h3>
-        <input
-          type="password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-        />
-        <button
-          className="btn primary"
-          onClick={() =>
-            sendTd({
-              "@type": "checkAuthenticationPassword",
-              password,
-            })
-          }
-        >
-          Войти
-        </button>
-      </div>
-    );
-  }
 
   if (!chatId) {
     return <div className="empty-stage">{tr(lang, "selectChatPrompt")}</div>;
@@ -722,11 +805,19 @@ export function ChatWindow({
         >
           📎
         </button>
-        <input
+        <textarea
+          ref={draftRef}
+          rows={1}
+          className="composer-input"
           placeholder={tr(lang, "writeMessage")}
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && sendMessage()}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              sendMessage();
+            }
+          }}
         />
         <button className="btn primary" onClick={sendMessage}>
           {tr(lang, "send")}

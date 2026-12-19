@@ -22,11 +22,17 @@ export function QuickScriptModal({ open, onClose, onSend }: Props) {
     setErr("");
     invoke<ManualScript[]>("get_scripts")
       .then((list) => {
-        const enabled = list.filter((s) => s.enabled && s.response_text.trim());
-        setScripts(enabled);
-        if (enabled.length > 0 && !selectedId) {
-          setSelectedId(enabled[0].id);
-          setCustomText(enabled[0].response_text);
+        const available = list
+          .filter((s) => s.response_text.trim())
+          .sort((a, b) => {
+            const aFirst = a.name.toLowerCase().includes("первое") || a.id.toLowerCase().includes("1") ? 0 : 1;
+            const bFirst = b.name.toLowerCase().includes("первое") || b.id.toLowerCase().includes("1") ? 0 : 1;
+            return aFirst - bFirst;
+          });
+        setScripts(available);
+        if (available.length > 0 && !selectedId) {
+          setSelectedId(available[0].id);
+          setCustomText(available[0].response_text);
         }
       })
       .catch(console.error);

@@ -26,6 +26,9 @@ export interface BotConfig {
   bot_token: string;
   bot_username: string;
   llm_api_key: string;
+  llm_provider?: "gemini" | "claude" | "auto";
+  claude_api_key?: string;
+  claude_model?: string;
   fallback_text: string;
   proxy_url: string;
   reply_delay_sec?: number;
@@ -144,6 +147,9 @@ export interface AccountSettingsPrefs {
   screenshotAskAfterScript?: boolean;
   screenshotFolderPath?: string;
   screenshotDisabledScriptIds?: string[];
+  webSiteUrl?: string;
+  webSiteAiInstructions?: string;
+  ghostMode?: boolean;
 }
 
 export interface ScreenshotPromptContext {

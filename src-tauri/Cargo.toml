@@ -1,10 +1,10 @@
 [package]
-name = "tg-custom-client"
+name = "Bizgram"
 version = "0.1.0"
 edition = "2021"
 
 [lib]
-name = "tg_custom_client_lib"
+name = "Bizgram"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
@@ -21,3 +21,4 @@ reqwest = { version = "0.12", features = ["json", "socks"] }
 dashmap = "6.0"
 anyhow = "1.0"
 base64 = "0.22"
+headless_chrome = "1.0"

@@ -1,6 +1,8 @@
 pub mod bot_studio;
 pub mod network;
+pub mod panel_automation;
 pub mod tdlib;
+pub mod visit_artifacts;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use std::path::PathBuf;
@@ -9,7 +11,7 @@ use tauri::{Manager, State};
 
 use bot_studio::ai_router::{
     analyze_incoming_with_ai, assistant_chat_with_ai, choose_script_with_ai, match_script_locally_scored,
-    AiAnalysisResult, AiChatTurn,
+    AiAnalysisResult, AiChatTurn, LlmCredentials,
 };
 use bot_studio::bot_worker::{build_http_client, BotConfig, BotWorker};
 use bot_studio::scripts::{ManualScript, ScriptStore};
@@ -232,15 +234,34 @@ async fn ai_route_text(
 ) -> Result<Option<String>, String> {
     let cfg = state.bot_worker.get_config().await;
     let scripts = state.scripts.list().await;
-    if cfg.llm_api_key.trim().is_empty() {
+    let creds = LlmCredentials {
+        provider: &cfg.llm_provider,
+        gemini_key: &cfg.llm_api_key,
+        claude_key: &cfg.claude_api_key,
+        claude_model: &cfg.claude_model,
+    };
+    if !creds.has_key() {
         return Ok(match_script_locally_scored(&user_message, &scripts).map(|(s, _)| s.response_text));
     }
     let client = build_http_client(&cfg.proxy_url).map_err(|e| e.to_string())?;
-    match choose_script_with_ai(&client, &cfg.llm_api_key, &user_message, &scripts).await {
+    match choose_script_with_ai(&client, &creds, &user_message, &scripts).await {
         Ok(Some(m)) => Ok(Some(m.response_text)),
         Ok(None) => Ok(None),
         Err(e) => Err(e.to_string()),
     }
+}
+
+fn is_transient_ai_error(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("429")
+        || low.contains("503")
+        || low.contains("502")
+        || low.contains("504")
+        || low.contains("rate limit")
+        || low.contains("overloaded")
+        || low.contains("temporarily unavailable")
+        || low.contains("timeout")
+        || low.contains("timed out")
 }
 
 #[tauri::command]
@@ -255,9 +276,15 @@ async fn ai_analyze_incoming(
     let scripts = state.scripts.list().await;
     let client = build_http_client(&cfg.proxy_url).map_err(|e| e.to_string())?;
     let mode = mode_override.unwrap_or_else(|| cfg.reply_mode.clone());
+    let creds = LlmCredentials {
+        provider: &cfg.llm_provider,
+        gemini_key: &cfg.llm_api_key,
+        claude_key: &cfg.claude_api_key,
+        claude_model: &cfg.claude_model,
+    };
     analyze_incoming_with_ai(
         &client,
-        &cfg.llm_api_key,
+        &creds,
         &user_message,
         peer_name.as_deref().unwrap_or("Собеседник"),
         history.as_deref().unwrap_or(&[]),
@@ -277,17 +304,25 @@ async fn ai_assistant_chat(
     state: State<'_, AppState>,
     user_message: String,
     history: Option<Vec<AiChatTurn>>,
+    include_scripts: Option<bool>,
 ) -> Result<String, String> {
     let cfg = state.bot_worker.get_config().await;
     let scripts = state.scripts.list().await;
     let client = build_http_client(&cfg.proxy_url).map_err(|e| e.to_string())?;
+    let creds = LlmCredentials {
+        provider: &cfg.llm_provider,
+        gemini_key: &cfg.llm_api_key,
+        claude_key: &cfg.claude_api_key,
+        claude_model: &cfg.claude_model,
+    };
     assistant_chat_with_ai(
         &client,
-        &cfg.llm_api_key,
+        &creds,
         &user_message,
         history.as_deref().unwrap_or(&[]),
         &scripts,
         &cfg.ai_system_prompt,
+        include_scripts.unwrap_or(true),
     )
     .await
     .map_err(|e| e.to_string())
@@ -443,6 +478,282 @@ async fn open_path_in_explorer(path: String) -> Result<(), String> {
     }
 }
 
+
+fn normalize_web_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "https://www.google.com".to_string();
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    }
+}
+
+fn strip_html_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len().min(16384));
+    let mut in_tag = false;
+    let mut skip_depth = 0usize;
+    let lower = html.to_lowercase();
+    let bytes = html.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if lower_bytes[i..].starts_with(b"<script") || lower_bytes[i..].starts_with(b"<style") {
+            skip_depth += 1;
+            in_tag = true;
+            i += 1;
+            continue;
+        }
+        if lower_bytes[i..].starts_with(b"</script>") || lower_bytes[i..].starts_with(b"</style>") {
+            if skip_depth > 0 {
+                skip_depth -= 1;
+            }
+        }
+        let ch = html[i..].chars().next().unwrap_or(' ');
+        let step = ch.len_utf8();
+        if ch == '<' {
+            in_tag = true;
+        } else if ch == '>' {
+            in_tag = false;
+            if skip_depth == 0 {
+                out.push(' ');
+            }
+        } else if !in_tag && skip_depth == 0 {
+            out.push(ch);
+        }
+        i += step;
+    }
+
+    out.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(8000)
+        .collect()
+}
+
+#[tauri::command]
+async fn open_site_window(app_handle: tauri::AppHandle, url: String) -> Result<(), String> {
+    let normalized = normalize_web_url(&url);
+    let parsed = tauri::Url::parse(&normalized)
+        .map_err(|e| format!("Некорректная ссылка {normalized}: {e}"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let label = format!("site_browser_{ts}");
+    tauri::WebviewWindowBuilder::new(&app_handle, label, tauri::WebviewUrl::External(parsed))
+        .title("Браузер клиента")
+        .inner_size(1100.0, 760.0)
+        .build()
+        .map_err(|e| format!("Не удалось открыть окно сайта: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn fetch_site_text(state: State<'_, AppState>, url: String) -> Result<String, String> {
+    let normalized = normalize_web_url(&url);
+    let cfg = state.bot_worker.get_config().await;
+    let client = build_http_client(&cfg.proxy_url).map_err(|e| e.to_string())?;
+    let resp = client
+        .get(&normalized)
+        .header(
+            reqwest::header::USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка загрузки {normalized}: {e}"))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("Ошибка чтения ответа: {e}"))?;
+    let text = strip_html_to_text(&body);
+    if text.is_empty() {
+        return Ok(format!("HTTP {status}: страница загружена, но текстового содержимого не найдено."));
+    }
+    Ok(text)
+}
+
+#[tauri::command]
+async fn import_usernames_from_txt() -> Result<Option<String>, String> {
+    let selected_path = tokio::task::spawn_blocking(|| -> Result<String, String> {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let ps_script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Выберите TXT, CSV или XLSX файл с базой @username'; $d.Filter = 'База (@username) (*.txt;*.csv;*.xlsx)|*.txt;*.csv;*.xlsx|Excel (*.xlsx)|*.xlsx|Text (*.txt;*.csv)|*.txt;*.csv|All files (*.*)|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $d.FileName }";
+            let out = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-STA", "-Command", ps_script])
+                .creation_flags(0x08000000)
+                .output()
+                .map_err(|e| format!("Не удалось открыть диалог выбора файла: {}", e))?;
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Err("Диалог импорта поддерживается только на Windows".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("Ошибка задачи диалога: {}", e))??;
+
+    if selected_path.is_empty() {
+        return Ok(None);
+    }
+
+    if selected_path.to_lowercase().ends_with(".xlsx") {
+        let path_clone = selected_path.clone();
+        let extracted = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                let ps_xlsx = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$p = $env:BIZGRAM_XLSX_PATH
+$zip = [System.IO.Compression.ZipFile]::OpenRead($p)
+try {
+    $shared = @()
+    $ssEntry = $zip.GetEntry('xl/sharedStrings.xml')
+    if ($ssEntry) {
+        $sr = New-Object System.IO.StreamReader($ssEntry.Open(), [System.Text.Encoding]::UTF8)
+        [xml]$ssXml = $sr.ReadToEnd()
+        $sr.Close()
+        foreach ($si in $ssXml.SelectNodes("//*[local-name()='si']")) {
+            $tNodes = $si.SelectNodes(".//*[local-name()='t']")
+            $sb = New-Object System.Text.StringBuilder
+            foreach ($tn in $tNodes) { [void]$sb.Append($tn.InnerText) }
+            $shared += $sb.ToString()
+        }
+    }
+    $results = New-Object System.Collections.Generic.List[string]
+    $sheets = $zip.Entries | Where-Object { $_.FullName -like 'xl/worksheets/sheet*.xml' } | Sort-Object FullName
+    foreach ($sh in $sheets) {
+        $sr = New-Object System.IO.StreamReader($sh.Open(), [System.Text.Encoding]::UTF8)
+        [xml]$shXml = $sr.ReadToEnd()
+        $sr.Close()
+        foreach ($c in $shXml.SelectNodes("//*[local-name()='c']")) {
+            $tAttr = $c.GetAttribute('t')
+            if ($tAttr -eq 's') {
+                $v = $c.SelectSingleNode("*[local-name()='v']")
+                if ($v) {
+                    $idx = 0
+                    if ([int]::TryParse($v.InnerText, [ref]$idx) -and $idx -ge 0 -and $idx -lt $shared.Count) {
+                        $val = $shared[$idx].Trim()
+                        if ($val) { $results.Add($val) }
+                    }
+                }
+            } elseif ($tAttr -eq 'inlineStr') {
+                $is = $c.SelectSingleNode("*[local-name()='is']")
+                if ($is) {
+                    $val = $is.InnerText.Trim()
+                    if ($val) { $results.Add($val) }
+                }
+            } else {
+                $v = $c.SelectSingleNode("*[local-name()='v']")
+                if ($v) {
+                    $val = $v.InnerText.Trim()
+                    if ($val) { $results.Add($val) }
+                }
+            }
+        }
+    }
+    Write-Output ($results -join "`n")
+} finally {
+    $zip.Dispose()
+}
+"#;
+                let out = std::process::Command::new("powershell")
+                    .env("BIZGRAM_XLSX_PATH", &path_clone)
+                    .args(["-NoProfile", "-Command", ps_xlsx])
+                    .creation_flags(0x08000000)
+                    .output()
+                    .map_err(|e| format!("Не удалось прочитать XLSX-файл: {}", e))?;
+                if !out.status.success() {
+                    let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(format!("Ошибка чтения Excel (.xlsx): {}", err_txt));
+                }
+                Ok(String::from_utf8_lossy(&out.stdout).to_string())
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                Err("Импорт XLSX поддерживается только на Windows".to_string())
+            }
+        })
+        .await
+        .map_err(|e| format!("Ошибка задачи чтения XLSX: {}", e))??;
+
+        return Ok(Some(extracted.trim_start_matches('\u{feff}').to_string()));
+    }
+
+    let raw = tokio::fs::read_to_string(&selected_path)
+        .await
+        .map_err(|e| format!("Не удалось прочитать файл: {}", e))?;
+    Ok(Some(raw.trim_start_matches('\u{feff}').to_string()))
+}
+
+#[tauri::command]
+async fn import_scripts_from_file(state: State<'_, AppState>) -> Result<Option<Vec<ManualScript>>, String> {
+    let selected_path = tokio::task::spawn_blocking(|| -> Result<String, String> {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let ps_script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = 'Выберите файл скриптов (.json)'; $d.Filter = 'JSON files (*.json)|*.json|All files (*.*)|*.*'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $d.FileName }";
+            let out = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-STA", "-Command", ps_script])
+                .creation_flags(0x08000000)
+                .output()
+                .map_err(|e| format!("Не удалось открыть диалог выбора файла: {}", e))?;
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Err("Диалог импорта поддерживается только на Windows".to_string())
+        }
+    })
+    .await
+    .map_err(|e| format!("Ошибка задачи диалога: {}", e))??;
+
+    if selected_path.is_empty() {
+        return Ok(None);
+    }
+
+    let raw = tokio::fs::read_to_string(&selected_path)
+        .await
+        .map_err(|e| format!("Не удалось прочитать файл: {}", e))?;
+    let clean = raw.trim_start_matches('\u{feff}').trim();
+    let parsed: Vec<ManualScript> = serde_json::from_str(clean)
+        .map_err(|e| format!("Неверный формат JSON скриптов: {}", e))?;
+    if parsed.is_empty() {
+        return Err("В выбранном файле нет ни одного скрипта".to_string());
+    }
+    state
+        .scripts
+        .replace_all(parsed.clone())
+        .await
+        .map_err(|e| format!("Не удалось сохранить скрипты: {}", e))?;
+    Ok(Some(parsed))
+}
+
+#[tauri::command]
+async fn export_scripts_to_desktop(state: State<'_, AppState>) -> Result<String, String> {
+    let scripts = state.scripts.list().await;
+    let json = serde_json::to_string_pretty(&scripts).map_err(|e| e.to_string())?;
+    let base_dir = std::env::var("USERPROFILE")
+        .map(|p| PathBuf::from(p).join("Desktop"))
+        .unwrap_or_else(|_| PathBuf::from("../data/bot_studio"));
+    let _ = tokio::fs::create_dir_all(&base_dir).await;
+    let out_path = base_dir.join("bizgram-scripts.json");
+    tokio::fs::write(&out_path, json.as_bytes())
+        .await
+        .map_err(|e| format!("Не удалось записать файл: {}", e))?;
+    Ok(out_path.to_string_lossy().to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let scripts = Arc::new(ScriptStore::new("../data/bot_studio/scripts.json"));
@@ -457,6 +768,9 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .manage(app_state)
         .setup(|app| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.set_title("Bizgram");
+            }
             let state = app.state::<AppState>();
             let scripts = state.scripts.clone();
             tauri::async_runtime::spawn(async move {
@@ -475,6 +789,9 @@ pub fn run() {
             read_local_file_base64,
             get_scripts,
             save_scripts,
+            export_scripts_to_desktop,
+            import_scripts_from_file,
+            import_usernames_from_txt,
             configure_bot,
             get_bot_config,
             ai_route_text,
@@ -484,7 +801,13 @@ pub fn run() {
             stop_bot_worker,
             get_bot_status,
             capture_window_screenshot,
-            open_path_in_explorer
+            open_path_in_explorer,
+            open_site_window,
+            fetch_site_text,
+            panel_automation::automate_panel_create_link,
+            panel_automation::check_panel_link_status,
+            visit_artifacts::ensure_dir_path,
+            visit_artifacts::write_text_file_utf8
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

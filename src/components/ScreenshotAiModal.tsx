@@ -31,7 +31,7 @@ export function ScreenshotAiModal({
   onCaptureScreenshot,
   onClose,
 }: Props) {
-  const realChats = chats.filter((c) => !c.isServiceBot && !c.isPinnedGuide && !c.isPinnedAi);
+  const realChats = chats.filter((c) => !c.isServiceBot && !c.isPinnedGuide && !c.isPinnedAi && c.id !== 777000 && c.id !== 1271266957);
   const [selectedChatId, setSelectedChatId] = useState<number>(0);
   const [capturing, setCapturing] = useState(false);
   const [hidingForCapture, setHidingForCapture] = useState(false);
@@ -124,6 +124,7 @@ export function ScreenshotAiModal({
       const answer = await invoke<string>("ai_assistant_chat", {
         userMessage: `${ctxBlock}\n\nВопрос пользователя по этому чату/скриншоту: ${q}`,
         history: aiTurns.slice(-8),
+        includeScripts: false,
       });
 
       setAiTurns((prev) => [...prev, { role: "model", text: answer }]);

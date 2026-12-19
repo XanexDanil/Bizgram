@@ -37,6 +37,23 @@ pub struct AiAnalysisResult {
     pub blocked_by_guard: bool,
 }
 
+pub struct LlmCredentials<'a> {
+    pub provider: &'a str,
+    pub gemini_key: &'a str,
+    pub claude_key: &'a str,
+    pub claude_model: &'a str,
+}
+
+impl<'a> LlmCredentials<'a> {
+    pub fn has_key(&self) -> bool {
+        match self.provider {
+            "claude" => !self.claude_key.trim().is_empty(),
+            "auto" => !self.gemini_key.trim().is_empty() || !self.claude_key.trim().is_empty(),
+            _ => !self.gemini_key.trim().is_empty(),
+        }
+    }
+}
+
 pub fn default_security_reply() -> String {
     "Я отвечаю только на вопросы по теме обращения. Подскажите, пожалуйста, чем могу помочь?".to_string()
 }
@@ -277,8 +294,9 @@ async fn call_gemini_raw(
     }
 
     let mut models: Vec<String> = vec![
-        "gemini-3.8-flash".to_string(),
         "gemini-2.5-flash".to_string(),
+        "gemini-2.0-flash".to_string(),
+        "gemini-2.5-flash-lite".to_string(),
     ];
     let mut last_err = String::new();
     let mut tried_dynamic = false;
@@ -292,8 +310,12 @@ async fn call_gemini_raw(
         );
 
         let mut gen_cfg = json!({
-            "temperature": temperature
+            "temperature": temperature,
+            "maxOutputTokens": 2048
         });
+        if model.contains("2.5") {
+            gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": 0 });
+        }
         if json_mode {
             gen_cfg["responseMimeType"] = json!("application/json");
         }
@@ -306,7 +328,7 @@ async fn call_gemini_raw(
             "generationConfig": gen_cfg
         });
 
-        let resp = match client.post(&url).json(&body).send().await {
+        let resp = match client.post(&url).timeout(std::time::Duration::from_secs(12)).json(&body).send().await {
             Ok(r) => r,
             Err(e) => {
                 last_err = format!("Ошибка сети при запросе к Gemini: {e}");
@@ -329,7 +351,7 @@ async fn call_gemini_raw(
             let code = status.as_u16();
             if code == 404 || code == 503 || code == 429 || code == 500 {
                 if code == 503 || code == 429 {
-                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 }
                 if idx == models.len() && !tried_dynamic {
                     tried_dynamic = true;
@@ -348,7 +370,18 @@ async fn call_gemini_raw(
                                     }
                                     if let Some(name) = m.get("name").and_then(|v| v.as_str()) {
                                         let short = name.strip_prefix("models/").unwrap_or(name).to_string();
-                                        if short.contains("flash") && !models.contains(&short) {
+                                        let low = short.to_lowercase();
+                                        let excluded = low.contains("tts")
+                                            || low.contains("audio")
+                                            || low.contains("image")
+                                            || low.contains("imagen")
+                                            || low.contains("veo")
+                                            || low.contains("embedding")
+                                            || low.contains("robotics")
+                                            || low.contains("computer-use")
+                                            || low.contains("live")
+                                            || low.contains("exp");
+                                        if low.contains("flash") && !excluded && !models.contains(&short) && models.len() < 5 {
                                             models.push(short);
                                         }
                                     }
@@ -362,16 +395,243 @@ async fn call_gemini_raw(
             return Err(anyhow!(last_err));
         }
 
-        if let Some(text) = val
-            .pointer("/candidates/0/content/parts/0/text")
-            .and_then(|v| v.as_str())
+        if let Some(parts) = val
+            .pointer("/candidates/0/content/parts")
+            .and_then(|v| v.as_array())
         {
-            return Ok(text.trim().to_string());
+            let combined: String = parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("");
+            if !combined.trim().is_empty() {
+                return Ok(combined.trim().to_string());
+            }
         }
         last_err = format!("Gemini ({model}) вернул пустой ответ");
     }
 
     Err(anyhow!(last_err))
+}
+
+
+async fn call_claude_raw(
+    client: &Client,
+    api_key: &str,
+    system_prompt: &str,
+    contents: Vec<Value>,
+    temperature: f32,
+    json_mode: bool,
+    preferred_model: &str,
+) -> Result<String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err(anyhow!("Claude API Key не указан"));
+    }
+
+    let mut messages: Vec<Value> = Vec::new();
+    for item in contents {
+        let raw_role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+        let role = if raw_role == "model" || raw_role == "assistant" {
+            "assistant"
+        } else {
+            "user"
+        };
+        let text = item
+            .get("parts")
+            .and_then(|p| p.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|p| p.get("text"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            continue;
+        }
+        if let Some(last) = messages.last_mut() {
+            if last.get("role").and_then(|v| v.as_str()) == Some(role) {
+                let prev = last.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                let merged = format!("{prev}\n{text}");
+                *last = json!({ "role": role, "content": merged });
+                continue;
+            }
+        }
+        messages.push(json!({ "role": role, "content": text }));
+    }
+
+    if messages.first().and_then(|m| m.get("role")).and_then(|v| v.as_str()) != Some("user") {
+        messages.insert(0, json!({ "role": "user", "content": "Начинаем." }));
+    }
+
+    let final_sys = if json_mode {
+        format!("{system_prompt}\n\nОТВЕЧАЙ СТРОГО ОДНИМ ВАЛИДНЫМ JSON-ОБЪЕКТОМ БЕЗ MARKDOWN И ПОЯСНЕНИЙ.")
+    } else {
+        system_prompt.to_string()
+    };
+
+    let mut models: Vec<String> = Vec::new();
+    let pref = preferred_model.trim();
+    if !pref.is_empty() {
+        models.push(pref.to_string());
+    }
+    for fallback in [
+        "claude-sonnet-4-20250514",
+        "claude-3-7-sonnet-latest",
+        "claude-3-5-sonnet-latest",
+        "claude-3-5-haiku-latest",
+    ] {
+        if !models.iter().any(|m| m == fallback) {
+            models.push(fallback.to_string());
+        }
+    }
+
+    let mut last_err = anyhow!("Claude не ответил");
+    for model in models {
+        let body = json!({
+            "model": model,
+            "max_tokens": 1500,
+            "temperature": temperature,
+            "system": final_sys,
+            "messages": messages
+        });
+
+        let resp = match client
+            .post("https://api.anthropic.com/v1/messages")
+            .header("x-api-key", key)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = anyhow!("Ошибка сети Claude ({model}): {e}");
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        let val: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = anyhow!("Ошибка чтения ответа Claude ({model}): {e}");
+                continue;
+            }
+        };
+
+        if !status.is_success() {
+            let msg = val
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("Unknown error");
+            last_err = anyhow!("Claude ({model}) HTTP {status}: {msg}");
+            if status.as_u16() == 404 || status.as_u16() == 429 || status.as_u16() >= 500 {
+                continue;
+            }
+            return Err(last_err);
+        }
+
+        let text = val
+            .get("content")
+            .and_then(|c| c.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        if text.is_empty() {
+            last_err = anyhow!("Claude ({model}) вернул пустой ответ");
+            continue;
+        }
+        return Ok(text);
+    }
+
+    Err(last_err)
+}
+
+async fn call_llm_raw(
+    client: &Client,
+    creds: &LlmCredentials<'_>,
+    system_prompt: &str,
+    contents: Vec<Value>,
+    temperature: f32,
+    json_mode: bool,
+) -> Result<String> {
+    match creds.provider {
+        "claude" => {
+            call_claude_raw(
+                client,
+                creds.claude_key,
+                system_prompt,
+                contents,
+                temperature,
+                json_mode,
+                creds.claude_model,
+            )
+            .await
+        }
+        "auto" => {
+            if !creds.gemini_key.trim().is_empty() {
+                match call_gemini_raw(
+                    client,
+                    creds.gemini_key,
+                    system_prompt,
+                    contents.clone(),
+                    temperature,
+                    json_mode,
+                )
+                .await
+                {
+                    Ok(ok) => return Ok(ok),
+                    Err(gem_err) => {
+                        if !creds.claude_key.trim().is_empty() {
+                            return call_claude_raw(
+                                client,
+                                creds.claude_key,
+                                system_prompt,
+                                contents,
+                                temperature,
+                                json_mode,
+                                creds.claude_model,
+                            )
+                            .await
+                            .map_err(|cl_err| anyhow!("{gem_err} | Резерв Claude: {cl_err}"));
+                        }
+                        return Err(gem_err);
+                    }
+                }
+            }
+            call_claude_raw(
+                client,
+                creds.claude_key,
+                system_prompt,
+                contents,
+                temperature,
+                json_mode,
+                creds.claude_model,
+            )
+            .await
+        }
+        _ => {
+            call_gemini_raw(
+                client,
+                creds.gemini_key,
+                system_prompt,
+                contents,
+                temperature,
+                json_mode,
+            )
+            .await
+        }
+    }
 }
 
 fn format_scripts_for_prompt(scripts: &[ManualScript]) -> String {
@@ -393,7 +653,7 @@ fn format_scripts_for_prompt(scripts: &[ManualScript]) -> String {
 
 pub async fn analyze_incoming_with_ai(
     client: &Client,
-    api_key: &str,
+    creds: &LlmCredentials<'_>,
     user_message: &str,
     peer_name: &str,
     history: &[AiChatTurn],
@@ -435,9 +695,58 @@ pub async fn analyze_incoming_with_ai(
         _ => "paraphrase",
     };
 
+    let sig_check = significant_tokens(user_message);
+    let is_height_weight_msg = (sig_check.iter().any(|w| w == "см" || w == "cm")
+        && sig_check.iter().any(|w| w == "кг" || w == "kg"))
+        || (sig_check.iter().any(|w| w.contains("рост"))
+            && sig_check.iter().any(|w| w.contains("вес")))
+        || (sig_check.iter().filter(|w| w.chars().all(|c| c.is_ascii_digit())).count() >= 2
+            && (sig_check.iter().any(|w| w == "см" || w == "кг" || w == "cm" || w == "kg")));
+    let has_outgoing_history = history.iter().any(|h| h.role == "model");
+    let is_first_msg_script = |s: &ManualScript| -> bool {
+        let n = s.name.to_lowercase().replace('c', "с").replace('o', "о");
+        let id = s.id.to_lowercase().replace('c', "с").replace('o', "о");
+        n.contains("первое соо") || n.contains("1 соо") || id.contains("1 соо") || id.contains("первое")
+    };
+    // «Первое соо» / стартовые скрипты предназначены только для быстрой отправки по @username — ИИ их не триггерит при ответах
+    let _ = has_outgoing_history;
+    let filtered_scripts_buf: Vec<ManualScript> = scripts
+        .iter()
+        .filter(|s| !is_first_msg_script(s))
+        .cloned()
+        .collect();
+    let scripts: &[ManualScript] = &filtered_scripts_buf;
+
+    // Мгновенный приоритетный выбор скрипта «Рост и вес» при явном ответе с ростом/весом
+    if is_height_weight_msg {
+        if let Some(hw_script) = scripts.iter().find(|s| {
+            if !s.enabled || s.response_text.trim().is_empty() {
+                return false;
+            }
+            let n = s.name.to_lowercase();
+            let c = s.condition_description.to_lowercase();
+            (n.contains("рост") && n.contains("вес")) || (c.contains("рост") && c.contains("вес"))
+        }) {
+            let ex = hw_script.response_text.clone();
+            return Ok(AiAnalysisResult {
+                matched_script_id: Some(hw_script.id.clone()),
+                matched_script_name: Some(hw_script.name.clone()),
+                confidence: 0.96,
+                intent_summary: format!("Клиент указал рост и вес → «{}» (96%)", hw_script.name),
+                exact_reply: Some(ex.clone()),
+                paraphrased_reply: None,
+                steering_reply: None,
+                final_reply: Some(ex),
+                reply_mode_used: mode.to_string(),
+                used_llm: false,
+                blocked_by_guard: false,
+            });
+        }
+    }
+
     let local_match = match_script_locally_scored(user_message, scripts);
 
-    if api_key.trim().is_empty() {
+    if !creds.has_key() {
         if let Some((ref s, conf)) = local_match {
             if conf >= SCRIPT_MATCH_THRESHOLD {
                 return Ok(AiAnalysisResult {
@@ -548,7 +857,7 @@ pub async fn analyze_incoming_with_ai(
         "parts": [{ "text": prompt }]
     })];
 
-    match call_gemini_raw(client, api_key, &sys, contents, 0.25, true).await {
+    match call_llm_raw(client, creds, &sys, contents, 0.25, true).await {
         Ok(raw_text) => {
             let clean = extract_json_block(&raw_text);
             let parsed: Value = serde_json::from_str(clean)
@@ -682,11 +991,26 @@ pub async fn analyze_incoming_with_ai(
 
             let exact_reply = matched_script.map(|s| s.response_text.clone());
 
-            let final_reply = match mode {
+            let safe_paraphrase = paraphrased_reply.clone().filter(|p| {
+                if let Some(ex) = &exact_reply {
+                    let p_len = p.chars().count();
+                    let ex_len = ex.chars().count();
+                    if ex_len > 40 && p_len < (ex_len * 35 / 100) {
+                        return false;
+                    }
+                }
+                true
+            });
+            let mut final_reply = match mode {
                 "exact" => exact_reply.clone().or(llm_final),
-                "paraphrase" => paraphrased_reply.clone().or(llm_final).or(exact_reply.clone()),
-                _ => llm_final.or(paraphrased_reply.clone()).or(exact_reply.clone()),
+                "paraphrase" => safe_paraphrase.clone().or(llm_final).or(exact_reply.clone()),
+                _ => llm_final.or(safe_paraphrase.clone()).or(exact_reply.clone()),
             };
+            if let (Some(fr), Some(ex)) = (&final_reply, &exact_reply) {
+                if ex.chars().count() > 40 && fr.chars().count() < (ex.chars().count() * 35 / 100) {
+                    final_reply = Some(ex.clone());
+                }
+            }
 
             Ok(AiAnalysisResult {
                 matched_script_id: matched_script.map(|s| s.id.clone()),
@@ -744,34 +1068,45 @@ pub async fn analyze_incoming_with_ai(
 
 pub async fn assistant_chat_with_ai(
     client: &Client,
-    api_key: &str,
+    creds: &LlmCredentials<'_>,
     user_message: &str,
     history: &[AiChatTurn],
     scripts: &[ManualScript],
     custom_system_prompt: &str,
+    include_scripts: bool,
 ) -> Result<String> {
-    if api_key.trim().is_empty() {
-        if let Some((s, conf)) = match_script_locally_scored(user_message, scripts) {
-            return Ok(format!(
-                "🔎 Локальный подбор (без Gemini API Key)\n• Скрипт: {} ({}%)\n• Ответ: {}",
-                s.name,
-                (conf * 100.0).round() as i32,
-                s.response_text
-            ));
+    if !creds.has_key() {
+        if include_scripts {
+            if let Some((s, conf)) = match_script_locally_scored(user_message, scripts) {
+                return Ok(format!(
+                    "🔎 Локальный подбор (без Gemini API Key)\n• Скрипт: {} ({}%)\n• Ответ: {}",
+                    s.name,
+                    (conf * 100.0).round() as i32,
+                    s.response_text
+                ));
+            }
         }
         return Ok(
-            "Gemini API Key не указан в Bot Studio, а точного совпадения по локальным скриптам не найдено.\nДобавьте Gemini API Key в настройках Bot Studio, чтобы ИИ понимал любые запросы и перефразировал скрипты."
+            "⚠️ Gemini API Key не указан в Bizgram.\nДобавьте Gemini API Key в настройках Bizgram / ИИ → «Сохранить конфигурацию», чтобы общаться с ИИ и обучать его."
                 .to_string(),
         );
     }
 
-    let scripts_block = format_scripts_for_prompt(scripts);
-    let sys = format!(
-        "Ты встроенный ИИ-ассистент пользователя в кастомном Telegram-клиенте.\n\
-        Твоя задача — помогать пользователю клиента: анализировать его запросы, формулировать ответы клиентам, проверять и перефразировать скрипты с сохранением их точной сути, либо просто отвечать как умный помощник.\n\
-        Инструкция владельца: {custom_system_prompt}\n\n\
-        База скриптов пользователя:\n{scripts_block}"
-    );
+    let sys = if include_scripts {
+        let scripts_block = format_scripts_for_prompt(scripts);
+        format!(
+            "Ты встроенный ИИ-ассистент пользователя в кастомном Telegram-клиенте.\n\
+            Твоя задача — помогать пользователю клиента: анализировать его запросы, формулировать ответы клиентам, проверять и перефразировать скрипты с сохранением их точной сути, либо просто отвечать как умный помощник.\n\
+            Инструкция владельца: {custom_system_prompt}\n\n\
+            База скриптов пользователя:\n{scripts_block}"
+        )
+    } else {
+        format!(
+            "Ты встроенный ИИ-помощник владельца кастомного Telegram-клиента.\n\
+            В этом меню НЕ нужно проверять или подбирать скрипты автоответчика — просто общайся с владельцем, принимай его обучение/инструкции по сайту или скриншотам и отвечай по существу.\n\
+            Инструкция владельца: {custom_system_prompt}"
+        )
+    };
 
     let mut contents: Vec<Value> = history
         .iter()
@@ -794,18 +1129,18 @@ pub async fn assistant_chat_with_ai(
         "parts": [{ "text": user_message }]
     }));
 
-    call_gemini_raw(client, api_key, &sys, contents, 0.5, false).await
+    call_llm_raw(client, creds, &sys, contents, 0.5, false).await
 }
 
 pub async fn choose_script_with_ai(
     client: &Client,
-    api_key: &str,
+    creds: &LlmCredentials<'_>,
     user_message: &str,
     scripts: &[ManualScript],
 ) -> Result<Option<AiScriptMatch>> {
     let res = analyze_incoming_with_ai(
         client,
-        api_key,
+        creds,
         user_message,
         "Пользователь",
         &[],

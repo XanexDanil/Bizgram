@@ -21,6 +21,9 @@ export function BotControlPanel({
     bot_token: "",
     bot_username: "",
     llm_api_key: "",
+    llm_provider: "gemini",
+    claude_api_key: "",
+    claude_model: "claude-sonnet-4-20250514",
     fallback_text: "Спасибо за обращение! Уточните, пожалуйста, ваш вопрос.",
     proxy_url: "",
     reply_delay_sec: 0,
@@ -39,6 +42,9 @@ export function BotControlPanel({
       .then((c) =>
         setConfig({
           ...c,
+          llm_provider: (c.llm_provider as any) || "gemini",
+          claude_api_key: c.claude_api_key || "",
+          claude_model: c.claude_model || "claude-sonnet-4-20250514",
           reply_mode: (c.reply_mode as any) || "paraphrase",
           ai_system_prompt:
             c.ai_system_prompt ||
@@ -99,6 +105,41 @@ export function BotControlPanel({
     }
   };
 
+  const exportScriptsJson = async () => {
+    try {
+      await invoke("save_scripts", { scripts });
+      const savedPath = await invoke<string>("export_scripts_to_desktop");
+      setStatusOk(true);
+      setStatusMsg(`Скрипты сохранены: ${savedPath}`);
+      invoke("open_path_in_explorer", { path: savedPath }).catch(() => {});
+    } catch (e) {
+      const blob = new Blob([JSON.stringify(scripts, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "bizgram-scripts.json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setStatusOk(true);
+      setStatusMsg(`Скрипты выгружены в bizgram-scripts.json (${String(e)})`);
+    }
+  };
+
+  const handleNativeImportScripts = async () => {
+    try {
+      const imported = await invoke<ManualScript[] | null>("import_scripts_from_file");
+      if (!imported) return;
+      setScripts(imported);
+      setStatusOk(true);
+      setStatusMsg(`Импортировано скриптов: ${imported.length}`);
+    } catch (err) {
+      setStatusOk(false);
+      setStatusMsg(String(err));
+    }
+  };
+
   const addScript = () => {
     const next = [
       ...scripts,
@@ -116,7 +157,7 @@ export function BotControlPanel({
   return (
     <div className="bot-studio">
       <div className="studio-header">
-        <h2>Bot Studio — Сервисный бот и ИИ-роутер</h2>
+        <h2>Bizgram — Сервисный бот и ИИ-роутер</h2>
         <div className="studio-actions">
           <button className="btn primary" onClick={toggleWorker}>
             {running ? "Остановить бота" : "Запустить бота"}
@@ -149,11 +190,39 @@ export function BotControlPanel({
             />
           </label>
           <label>
+            Провайдер ИИ (LLM)
+            <select
+              value={config.llm_provider || "gemini"}
+              onChange={(e) => setConfig({ ...config, llm_provider: e.target.value as any })}
+            >
+              <option value="gemini">Gemini (Google AI)</option>
+              <option value="claude">Claude (Anthropic)</option>
+              <option value="auto">Авто (Gemini → резерв Claude)</option>
+            </select>
+          </label>
+          <label>
             Gemini API Key
             <input
               type="password"
               value={config.llm_api_key}
               onChange={(e) => setConfig({ ...config, llm_api_key: e.target.value })}
+            />
+          </label>
+          <label>
+            Claude API Key (Anthropic)
+            <input
+              type="password"
+              placeholder="sk-ant-..."
+              value={config.claude_api_key || ""}
+              onChange={(e) => setConfig({ ...config, claude_api_key: e.target.value })}
+            />
+          </label>
+          <label>
+            Модель Claude
+            <input
+              placeholder="claude-sonnet-4-20250514"
+              value={config.claude_model || "claude-sonnet-4-20250514"}
+              onChange={(e) => setConfig({ ...config, claude_model: e.target.value })}
             />
           </label>
           <label>
@@ -276,7 +345,13 @@ export function BotControlPanel({
         <div className="panel-card">
           <div className="card-head">
             <h3>Ручные скрипты ({scripts.length})</h3>
-            <div style={{ display: "flex", gap: "6px" }}>
+            <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+              <button className="btn small secondary" onClick={exportScriptsJson} title="Сохранить скрипты на Рабочий стол (.json)">
+                Экспорт
+              </button>
+              <button className="btn small secondary" onClick={handleNativeImportScripts} title="Выбрать файл скриптов (.json) и установить">
+                Импорт
+              </button>
               <button className="btn small secondary" onClick={() => persistScripts(scripts, true)}>
                 Сохранить
               </button>

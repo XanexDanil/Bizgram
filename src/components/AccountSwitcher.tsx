@@ -23,6 +23,8 @@ interface Props {
   onOpenBotStudio: () => void;
   openAddTrigger?: number;
   lang?: Lang;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
 }
 
 function formatProxyStatus(
@@ -94,6 +96,8 @@ export function AccountSwitcher({
   onOpenBotStudio,
   openAddTrigger = 0,
   lang = "ru",
+  collapsed = false,
+  onToggleCollapse,
 }: Props) {
   const [modalOpen, setModalOpen] = useState(false);
   const [loginMode, setLoginMode] = useState<"phone" | "api">("phone");
@@ -183,24 +187,38 @@ export function AccountSwitcher({
 
   return (
     <aside className="account-rail">
-      <div className="rail-title" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <span>{tr(lang, "accounts")}</span>
-        <button
-          className="icon-btn"
-          style={{ fontSize: "14px", padding: "2px 6px" }}
-          title={hideIp ? "Показать IP-адрес" : "Скрыть IP-адрес"}
-          onClick={() => {
-            const next = !hideIp;
-            setHideIp(next);
-            localStorage.setItem("tg_hide_proxy_ip", next ? "1" : "0");
-          }}
-        >
-          {hideIp ? "🙈" : "👁"}
-        </button>
+      <div className="rail-title" style={{ display: "flex", alignItems: "center", justifyContent: collapsed ? "center" : "space-between", gap: "6px", padding: collapsed ? "12px 6px" : "14px" }}>
+        {!collapsed && <span>{tr(lang, "accountsTitle")}</span>}
+        <div style={{ display: "flex", alignItems: "center", gap: "2px" }}>
+          {!collapsed && (
+            <button
+              className="icon-btn"
+              style={{ fontSize: "14px", padding: "2px 6px" }}
+              title={hideIp ? "Показать IP-адрес" : "Скрыть IP-адрес"}
+              onClick={() => {
+                const next = !hideIp;
+                setHideIp(next);
+                localStorage.setItem("tg_hide_proxy_ip", next ? "1" : "0");
+              }}
+            >
+              {hideIp ? "🙈" : "👁"}
+            </button>
+          )}
+          {onToggleCollapse && (
+            <button
+              className="icon-btn"
+              style={{ fontSize: "14px", padding: "2px 6px" }}
+              title={collapsed ? "Развернуть панель аккаунтов" : "Свернуть панель аккаунтов"}
+              onClick={onToggleCollapse}
+            >
+              {collapsed ? "»" : "«"}
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="account-list">
-        {accounts.map((acc) => {
+        {[...accounts].sort((a, b) => a.account_id.localeCompare(b.account_id, undefined, { numeric: true, sensitivity: "base" })).map((acc) => {
           const ps = formatProxyStatus(acc, proxyConfigs[acc.account_id], connectionStates[acc.account_id], ipGeoByAccount[acc.account_id], hideIp);
           return (
           <div
@@ -210,10 +228,29 @@ export function AccountSwitcher({
             <button
               className="account-pill-main"
               onClick={() => onSelect(acc.account_id)}
-              title={`Auth: ${acc.auth_state} | ${ps.title}`}
+              title={`${acc.account_id} | Auth: ${acc.auth_state} | ${ps.title}`}
+              style={collapsed ? { alignItems: "center", padding: "6px 2px" } : undefined}
             >
-              <span className="acc-name" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", width: "100%" }}>{acc.account_id}</span>
-              <span className="acc-meta" style={{ display: "flex", alignItems: "center", gap: "5px", minWidth: 0, width: "100%", fontSize: "11px" }}>
+              <span className="acc-name" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", width: "100%", textAlign: collapsed ? "center" : "left", fontSize: collapsed ? "11px" : undefined }}>
+                {collapsed ? acc.account_id.replace(/^acc_?/i, "#") || acc.account_id.slice(0, 2) : acc.account_id}
+              </span>
+              {!collapsed ? (
+                <span className="acc-meta" style={{ display: "flex", alignItems: "center", gap: "5px", minWidth: 0, width: "100%", fontSize: "11px" }}>
+                  <span
+                    style={{
+                      width: "7px",
+                      height: "7px",
+                      borderRadius: "50%",
+                      backgroundColor: ps.dot,
+                      display: "inline-block",
+                      flexShrink: 0,
+                    }}
+                  />
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {ps.label}
+                  </span>
+                </span>
+              ) : (
                 <span
                   style={{
                     width: "7px",
@@ -221,15 +258,12 @@ export function AccountSwitcher({
                     borderRadius: "50%",
                     backgroundColor: ps.dot,
                     display: "inline-block",
-                    flexShrink: 0,
+                    marginTop: "2px",
                   }}
                 />
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {ps.label}
-                </span>
-              </span>
+              )}
             </button>
-            <button
+            {!collapsed && <button
               className="icon-btn"
               title="Настройки аккаунта, сессии, прокси"
               onClick={() => {
@@ -238,18 +272,28 @@ export function AccountSwitcher({
               }}
             >
               ⚙
-            </button>
+            </button>}
           </div>
           );
         })}
       </div>
 
-      <div className="rail-footer">
-        <button className="btn primary" onClick={openModal}>
-          {tr(lang, "addAccount")}
+      <div className="rail-footer" style={collapsed ? { padding: "6px" } : undefined}>
+        <button
+          className="btn primary"
+          title={tr(lang, "addAccount")}
+          style={collapsed ? { padding: "8px 0", fontSize: "16px" } : undefined}
+          onClick={openModal}
+        >
+          {collapsed ? "+" : tr(lang, "addAccount")}
         </button>
-        <button className="btn secondary" onClick={onOpenBotStudio}>
-          {tr(lang, "botStudio")}
+        <button
+          className="btn secondary"
+          title={tr(lang, "botStudio")}
+          style={collapsed ? { padding: "8px 0", fontSize: "15px" } : undefined}
+          onClick={onOpenBotStudio}
+        >
+          {collapsed ? "🤖" : tr(lang, "botStudio")}
         </button>
       </div>
 
